@@ -1,10 +1,6 @@
 import Groq from "groq-sdk";
 import { NextResponse } from "next/server";
 
-const groq = new Groq({
-  apiKey: process.env.GROQ_API_KEY!,
-});
-
 export async function POST(req: Request) {
   try {
     const { tracks, mood } = await req.json();
@@ -16,6 +12,21 @@ export async function POST(req: Request) {
         { status: 400 }
       );
     }
+
+    const apiKey = process.env.GROQ_API_KEY?.trim();
+    if (!apiKey) {
+      console.error("GROQ_API_KEY is not set");
+      return NextResponse.json(
+        {
+          error: "Groq API key is not configured",
+          details: "GROQ_API_KEY environment variable is missing",
+          type: "auth_error",
+        },
+        { status: 500 }
+      );
+    }
+
+    const groq = new Groq({ apiKey });
 
     const prompt = `
 You are an AI music recommender for a focus timer app.

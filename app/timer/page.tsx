@@ -47,7 +47,7 @@ export default function TimerPage() {
           </p>
         </section>
 
-        <PomodoroTimer preferences={preferences} />
+        <PomodoroTimer />
 
         <div className="flex gap-3 justify-center pt-8">
           <Link

@@ -1,144 +1,29 @@
 "use client";
 
-import { useEffect, useRef } from "react";
-import { UserPreferences } from "./Onboarding";
 import { useTimer } from "@/app/context/TimerContext";
-import { addFocusActivityMinutes } from "@/app/utils/focusActivity";
 
-interface PomodoroTimerProps {
-  preferences?: UserPreferences | null;
-}
-
-type WindowWithWebAudio = Window & {
-  webkitAudioContext?: typeof AudioContext;
-};
-
-function playBeep() {
-  const AudioContextConstructor = window.AudioContext || (window as WindowWithWebAudio).webkitAudioContext;
-  if (!AudioContextConstructor) return;
-
-  const audioContext = new AudioContextConstructor();
-  const beepDuration = 0.2; // Duration of each beep
-  const beepInterval = 0.3; // Interval between beeps
-  const totalDuration = 3; // Total duration of beeping (3 seconds)
-  const numBeeps = Math.floor(totalDuration / beepInterval);
-
-  for (let i = 0; i < numBeeps; i++) {
-    const startTime = audioContext.currentTime + (i * beepInterval);
-    
-    const oscillator = audioContext.createOscillator();
-    const gainNode = audioContext.createGain();
-
-    oscillator.connect(gainNode);
-    gainNode.connect(audioContext.destination);
-
-    oscillator.frequency.value = 800;
-    oscillator.type = "sine";
-
-    gainNode.gain.setValueAtTime(0.3, startTime);
-    gainNode.gain.exponentialRampToValueAtTime(0.01, startTime + beepDuration);
-
-    oscillator.start(startTime);
-    oscillator.stop(startTime + beepDuration);
-  }
-}
-
-export default function PomodoroTimer({ preferences }: PomodoroTimerProps) {
-  const focusMinutes = preferences?.focusLength || 25;
-  const breakMinutes = preferences?.breakLength || 5;
-  
-  // Use global timer context instead of local state
+export default function PomodoroTimer() {
   const {
     timerSeconds,
-    setTimerSeconds,
     isRunning,
-    setIsRunning,
     sessionType,
-    setSessionType,
+    focusMinutes,
+    breakMinutes,
+    toggleTimer,
+    resetTimer,
+    switchSession,
   } = useTimer();
-  
-  const previousSessionTypeRef = useRef<"work" | "break">("work");
-  const userStartedTimerRef = useRef(false);
 
   const totalSeconds = sessionType === "work" ? focusMinutes * 60 : breakMinutes * 60;
-  const progress = ((totalSeconds - timerSeconds) / totalSeconds) * 100;
+  const rawProgress = totalSeconds > 0 ? ((totalSeconds - timerSeconds) / totalSeconds) * 100 : 0;
+  const progress = Math.min(100, Math.max(0, rawProgress));
   const circumference = 2 * Math.PI * 90;
   const strokeDashoffset = circumference - (progress / 100) * circumference;
-
-  // Reset timer when focus/break lengths change
-  useEffect(() => {
-    setIsRunning(false);
-    setTimerSeconds(sessionType === "work" ? focusMinutes * 60 : breakMinutes * 60);
-  }, [focusMinutes, breakMinutes, setIsRunning, setTimerSeconds, sessionType]);
-
-  // Track when work session completes
-  useEffect(() => {
-    if (previousSessionTypeRef.current === "work" && sessionType === "break" && preferences) {
-      // Work session just completed, update total focus time
-      const updatedPreferences = {
-        ...preferences,
-        totalFocusTime: preferences.totalFocusTime + focusMinutes,
-      };
-      localStorage.setItem("userPreferences", JSON.stringify(updatedPreferences));
-
-      addFocusActivityMinutes(focusMinutes);
-    }
-    previousSessionTypeRef.current = sessionType;
-  }, [sessionType, preferences, focusMinutes]);
-
-  useEffect(() => {
-    let interval: NodeJS.Timeout;
-
-    if (isRunning && timerSeconds > 0) {
-      interval = setInterval(() => {
-        const newSeconds = timerSeconds - 1;
-        
-        if (newSeconds <= 0) {
-          const newType: "work" | "break" = sessionType === "work" ? "break" : "work";
-          setSessionType(newType);
-          setIsRunning(false);
-          if (userStartedTimerRef.current) {
-            playBeep();
-            alert(`${sessionType} session complete! Time for a ${newType}!`);
-          }
-          userStartedTimerRef.current = false;
-          setTimerSeconds(newType === "work" ? focusMinutes * 60 : breakMinutes * 60);
-        } else {
-          setTimerSeconds(newSeconds);
-        }
-      }, 1000);
-    }
-
-    return () => clearInterval(interval);
-  }, [isRunning, timerSeconds, sessionType, focusMinutes, breakMinutes, setTimerSeconds, setSessionType, setIsRunning]);
-
-
 
   function formatTime(seconds: number): string {
     const mins = Math.floor(seconds / 60);
     const secs = seconds % 60;
     return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
-  }
-
-  function resetTimer() {
-    userStartedTimerRef.current = false;
-    setIsRunning(false);
-    setTimerSeconds(sessionType === "work" ? focusMinutes * 60 : breakMinutes * 60);
-  }
-
-  function switchSession() {
-    userStartedTimerRef.current = false;
-    setIsRunning(false);
-    const newType = sessionType === "work" ? "break" : "work";
-    setSessionType(newType);
-    setTimerSeconds(newType === "work" ? focusMinutes * 60 : breakMinutes * 60);
-  }
-
-  function toggleTimer() {
-    if (!isRunning) {
-      userStartedTimerRef.current = true;
-    }
-    setIsRunning(!isRunning);
   }
 
   const isWork = sessionType === "work";
@@ -167,7 +52,7 @@ export default function PomodoroTimer({ preferences }: PomodoroTimerProps) {
                 stroke="#374151"
                 strokeWidth="8"
               />
-              
+
               {/* Progress circle */}
               <circle
                 cx="100"
@@ -235,8 +120,6 @@ export default function PomodoroTimer({ preferences }: PomodoroTimerProps) {
           </button>
         </div>
       </div>
-
-      
     </section>
   );
 }

@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { UserPreferences } from "./Onboarding";
+import { USER_PREFERENCES_UPDATED_EVENT } from "@/app/lib/timer";
 
 interface QuickSettingsProps {
   preferences: UserPreferences | null;
@@ -15,12 +16,26 @@ export default function QuickSettings({ preferences, onSave, onClose }: QuickSet
 
   function handleSave() {
     if (preferences) {
+      let latestPreferences = preferences;
+      try {
+        const saved = localStorage.getItem("userPreferences");
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            latestPreferences = { ...preferences, ...parsed };
+          }
+        }
+      } catch {
+        // Keep current preferences prop if localStorage cannot be parsed
+      }
+
       const updated = {
-        ...preferences,
+        ...latestPreferences,
         focusLength,
         breakLength,
       };
       localStorage.setItem("userPreferences", JSON.stringify(updated));
+      window.dispatchEvent(new Event(USER_PREFERENCES_UPDATED_EVENT));
       onSave(updated);
       onClose();
     }

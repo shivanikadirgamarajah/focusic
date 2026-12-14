@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { USER_PREFERENCES_UPDATED_EVENT } from "@/app/lib/timer";
 
 interface OnboardingProps {
   onComplete: (preferences: UserPreferences) => void;
@@ -35,6 +36,7 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
         completed: true,
       };
       localStorage.setItem("userPreferences", JSON.stringify(preferences));
+      window.dispatchEvent(new Event(USER_PREFERENCES_UPDATED_EVENT));
       onComplete(preferences);
     }
   }

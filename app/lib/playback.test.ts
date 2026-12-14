@@ -6,7 +6,11 @@ import {
   EMBED_BLOCKED_SKIPPING_NOTICE,
   findNextUnblockedTrack,
   isEmbedBlockedError,
+  PlaybackProgressPlayer,
+  PlaybackProgressSnapshot,
+  readPlaybackProgress,
   resolveBlockedTrackAction,
+  startProgressPolling,
 } from "./playback";
 
 const playlist = [
@@ -380,6 +384,166 @@ describe("Playback embed-blocked helpers", () => {
       expect(attempts).toBe(1);
       expect(controller.isPending()).toBe(false);
       expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+
+  describe("readPlaybackProgress", () => {
+    it("returns null when player is missing or methods are unavailable", () => {
+      expect(readPlaybackProgress(null)).toBeNull();
+      expect(readPlaybackProgress(undefined)).toBeNull();
+      expect(readPlaybackProgress({})).toBeNull();
+      expect(readPlaybackProgress({ getCurrentTime: () => 10 })).toBeNull();
+      expect(readPlaybackProgress({ getDuration: () => 120 })).toBeNull();
+    });
+
+    it("returns null when duration is non-positive or non-finite", () => {
+      expect(
+        readPlaybackProgress({ getCurrentTime: () => 5, getDuration: () => 0 })
+      ).toBeNull();
+      expect(
+        readPlaybackProgress({ getCurrentTime: () => 5, getDuration: () => -10 })
+      ).toBeNull();
+      expect(
+        readPlaybackProgress({ getCurrentTime: () => 5, getDuration: () => Number.NaN })
+      ).toBeNull();
+    });
+
+    it("returns null when player methods throw", () => {
+      expect(
+        readPlaybackProgress({
+          getCurrentTime: () => {
+            throw new Error("not ready");
+          },
+          getDuration: () => 100,
+        })
+      ).toBeNull();
+    });
+
+    it("computes floored elapsed time, percentage progress, and floored duration", () => {
+      expect(
+        readPlaybackProgress({
+          getCurrentTime: () => 45.8,
+          getDuration: () => 180.9,
+        })
+      ).toEqual({
+        elapsedTime: 45,
+        progress: (45.8 / 180.9) * 100,
+        duration: 180,
+      });
+    });
+
+    it("clamps negative or overflowing currentTime into [0, duration]", () => {
+      expect(
+        readPlaybackProgress({
+          getCurrentTime: () => -5,
+          getDuration: () => 200,
+        })
+      ).toEqual({
+        elapsedTime: 0,
+        progress: 0,
+        duration: 200,
+      });
+
+      expect(
+        readPlaybackProgress({
+          getCurrentTime: () => 205.4,
+          getDuration: () => 200,
+        })
+      ).toEqual({
+        elapsedTime: 200,
+        progress: 100,
+        duration: 200,
+      });
+    });
+  });
+
+  describe("startProgressPolling", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("emits progress updates once a late-initialized player becomes available", () => {
+      let player: PlaybackProgressPlayer | null = null;
+      let currentTime = 0;
+      const updates: PlaybackProgressSnapshot[] = [];
+
+      const stopPolling = startProgressPolling(
+        () => player,
+        (snapshot) => {
+          updates.push(snapshot);
+        },
+        100
+      );
+
+      // Player is not initialized yet; polling ticks should no-op safely
+      vi.advanceTimersByTime(300);
+      expect(updates).toEqual([]);
+
+      // Player initializes and starts advancing without needing pause/resume
+      player = {
+        getCurrentTime: () => currentTime,
+        getDuration: () => 200,
+      };
+
+      currentTime = 12.4;
+      vi.advanceTimersByTime(100);
+      currentTime = 25.5;
+      vi.advanceTimersByTime(100);
+
+      expect(updates).toEqual([
+        { elapsedTime: 12, progress: 6.2, duration: 200 },
+        { elapsedTime: 25, progress: 12.75, duration: 200 },
+      ]);
+
+      stopPolling();
+      currentTime = 50;
+      vi.advanceTimersByTime(500);
+      expect(updates).toHaveLength(2);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("skips updates while player methods throw or duration is 0, then resumes cleanly", () => {
+      let ready = false;
+      let duration = 0;
+      let currentTime = 0;
+      const updates: PlaybackProgressSnapshot[] = [];
+
+      const stopPolling = startProgressPolling(
+        () => ({
+          getCurrentTime: () => {
+            if (!ready) throw new Error("iframe initializing");
+            return currentTime;
+          },
+          getDuration: () => duration,
+        }),
+        (snapshot) => {
+          updates.push(snapshot);
+        },
+        100
+      );
+
+      vi.advanceTimersByTime(200);
+      expect(updates).toEqual([]);
+
+      // Player methods stop throwing, but duration is not loaded yet
+      ready = true;
+      vi.advanceTimersByTime(200);
+      expect(updates).toEqual([]);
+
+      // Metadata loads and playback progresses
+      duration = 100;
+      currentTime = 15.2;
+      vi.advanceTimersByTime(100);
+
+      expect(updates).toEqual([
+        { elapsedTime: 15, progress: 15.2, duration: 100 },
+      ]);
+
+      stopPolling();
     });
   });
 });

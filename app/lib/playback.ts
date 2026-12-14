@@ -152,3 +152,61 @@ export function createPlayerInitController(
     isPending: () => isRunning || retryTimeoutId !== null,
   };
 }
+
+export interface PlaybackProgressPlayer {
+  getCurrentTime?: () => number;
+  getDuration?: () => number;
+}
+
+export interface PlaybackProgressSnapshot {
+  elapsedTime: number;
+  progress: number;
+  duration: number;
+}
+
+export function readPlaybackProgress(
+  player: PlaybackProgressPlayer | null | undefined
+): PlaybackProgressSnapshot | null {
+  if (!player?.getCurrentTime || !player.getDuration) {
+    return null;
+  }
+
+  try {
+    const currentTime = player.getCurrentTime();
+    const videoDuration = player.getDuration();
+
+    if (!Number.isFinite(videoDuration) || videoDuration <= 0) {
+      return null;
+    }
+
+    const safeCurrentTime =
+      Number.isFinite(currentTime) && currentTime > 0
+        ? Math.min(currentTime, videoDuration)
+        : 0;
+
+    return {
+      elapsedTime: Math.floor(safeCurrentTime),
+      progress: (safeCurrentTime / videoDuration) * 100,
+      duration: Math.floor(videoDuration),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function startProgressPolling(
+  getPlayer: () => PlaybackProgressPlayer | null | undefined,
+  onProgress: (snapshot: PlaybackProgressSnapshot) => void,
+  intervalMs: number = 100
+): () => void {
+  const intervalId = setInterval(() => {
+    const snapshot = readPlaybackProgress(getPlayer());
+    if (snapshot) {
+      onProgress(snapshot);
+    }
+  }, intervalMs);
+
+  return () => {
+    clearInterval(intervalId);
+  };
+}

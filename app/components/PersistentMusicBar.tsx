@@ -9,6 +9,7 @@ import {
   PlayerInitAttemptResult,
   PlayerInitController,
   resolveBlockedTrackAction,
+  startProgressPolling,
 } from "@/app/lib/playback";
 
 const likedSongsUpdatedEvent = "focusic:likedSongsUpdated";
@@ -102,6 +103,7 @@ export default function PersistentMusicBar() {
   const [isDragging, setIsDragging] = useState(false);
   const [duration, setDuration] = useState(0);
   const [isExpanded, setIsExpanded] = useState(false);
+  const [isPlayerReady, setIsPlayerReady] = useState(false);
   const isLiked = useSyncExternalStore(
     subscribeToLikedSongs,
     () => isTrackLiked(currentTrack?.videoId),
@@ -346,7 +348,8 @@ export default function PersistentMusicBar() {
       }
 
       try {
-        playerRef.current = new youtube.Player('youtube-player-container', {
+        let createdPlayer: YouTubePlayer | null = null;
+        createdPlayer = new youtube.Player('youtube-player-container', {
           height: '270',
           width: '480',
           videoId: currentTrackRef.current?.videoId ?? "",
@@ -360,6 +363,8 @@ export default function PersistentMusicBar() {
           events: {
 
             onReady: () => {
+              if (playerRef.current !== createdPlayer) return;
+              setIsPlayerReady(true);
               window.dispatchEvent(new Event("focusic:youtube-ready"));
               const selectedTrack = currentTrackRef.current;
               if (playerRef.current && selectedTrack?.videoId && !isNavigatingRef.current) {
@@ -375,9 +380,10 @@ export default function PersistentMusicBar() {
               }
             },
             onStateChange: (e) => {
-              if (isNavigatingRef.current) return;
+              if (isNavigatingRef.current || playerRef.current !== createdPlayer) return;
 
               if (e.data === youtube.PlayerState.PLAYING) {
+                setIsPlayerReady(true);
                 requestPlayback(true);
                 return;
               }
@@ -399,15 +405,18 @@ export default function PersistentMusicBar() {
               }
             },
             onError: (e) => {
+              if (playerRef.current !== createdPlayer) return;
               handlePlayerError(e.data);
             }
           }
         });
+        playerRef.current = createdPlayer;
         console.log("✅ Player initialized on demand");
         return "initialized";
       } catch (error) {
         console.error("Player init error:", error);
         playerRef.current = null;
+        setIsPlayerReady(false);
         return "abort";
       }
     };
@@ -581,27 +590,18 @@ export default function PersistentMusicBar() {
 
   // Update progress and duration
   useEffect(() => {
-    if (!isPlaying || isDragging || !playerRef.current) return;
+    if (!isPlaying || isDragging || !isPlayerReady) return;
 
-    const interval = setInterval(() => {
-      try {
-        if (!playerRef.current?.getCurrentTime) return;
-
-        const currentTime = playerRef.current.getCurrentTime?.() || 0;
-        const videoDuration = playerRef.current.getDuration?.() || 0;
-
-        if (videoDuration > 0) {
-          setElapsedTime(Math.floor(currentTime));
-          setProgress((currentTime / videoDuration) * 100);
-          setDuration(Math.floor(videoDuration));
-        }
-      } catch {
-        // Player methods may not be ready or player destroyed
-      }
-    }, 100);
-
-    return () => clearInterval(interval);
-  }, [isPlaying, isDragging]);
+    return startProgressPolling(
+      () => playerRef.current,
+      ({ elapsedTime: nextElapsedTime, progress: nextProgress, duration: nextDuration }) => {
+        setElapsedTime(nextElapsedTime);
+        setProgress(nextProgress);
+        setDuration(nextDuration);
+      },
+      100
+    );
+  }, [isPlaying, isDragging, isPlayerReady]);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -621,6 +621,7 @@ export default function PersistentMusicBar() {
         }
       }
       playerRef.current = null;
+      setIsPlayerReady(false);
     };
   }, [cancelPendingPlayerInit, clearPendingSkipTimeout]);
 

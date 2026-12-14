@@ -4,11 +4,15 @@ import { useMusic } from "@/app/context/MusicContext";
 import { useState, useEffect, useRef, useCallback, useSyncExternalStore } from "react";
 import { Track } from "@/app/types";
 import {
+  calculateScrubPosition,
+  canStartScrubbing,
   createPlayerInitController,
+  createScrubDragController,
   isEmbedBlockedError,
   PlayerInitAttemptResult,
   PlayerInitController,
   resolveBlockedTrackAction,
+  ScrubDragController,
 } from "@/app/lib/playback";
 
 const likedSongsUpdatedEvent = "focusic:likedSongsUpdated";
@@ -120,6 +124,8 @@ export default function PersistentMusicBar() {
   const skipTimeoutRef = useRef<number | null>(null);
   const queuedSkipVideoIdRef = useRef<string | null>(null);
   const playerInitControllerRef = useRef<PlayerInitController | null>(null);
+  const scrubControllerRef = useRef<ScrubDragController | null>(null);
+  const durationRef = useRef(duration);
 
   const toggleFullscreen = async () => {
     try {
@@ -188,6 +194,10 @@ export default function PersistentMusicBar() {
   useEffect(() => {
     tracksRef.current = tracks;
   }, [tracks]);
+
+  useEffect(() => {
+    durationRef.current = duration;
+  }, [duration]);
 
   // Detect navigation and safely cleanup player
   useEffect(() => {
@@ -319,6 +329,10 @@ export default function PersistentMusicBar() {
 
   const cancelPendingPlayerInit = useCallback(() => {
     playerInitControllerRef.current?.cancel();
+  }, []);
+
+  const cancelActiveScrub = useCallback(() => {
+    scrubControllerRef.current?.cancel();
   }, []);
 
   // Initialize player on demand
@@ -606,6 +620,7 @@ export default function PersistentMusicBar() {
   // Cleanup on unmount
   useEffect(() => {
     return () => {
+      cancelActiveScrub();
       cancelPendingPlayerInit();
       clearPendingSkipTimeout();
       if (playerRef.current) {
@@ -622,7 +637,7 @@ export default function PersistentMusicBar() {
       }
       playerRef.current = null;
     };
-  }, [cancelPendingPlayerInit, clearPendingSkipTimeout]);
+  }, [cancelActiveScrub, cancelPendingPlayerInit, clearPendingSkipTimeout]);
 
   const formatTime = (seconds: number) => {
     const mins = Math.floor(seconds / 60);
@@ -633,61 +648,68 @@ export default function PersistentMusicBar() {
     playbackNotice?.videoId === currentTrack?.videoId ? playbackNotice?.message ?? "" : "";
 
   const handleProgressClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!playerRef.current || !duration) return;
+    if (!canStartScrubbing(Boolean(playerRef.current), duration)) return;
 
     try {
       const progressBar = e.currentTarget;
       const rect = progressBar.getBoundingClientRect();
-      const clickX = e.clientX - rect.left;
-      const percentage = (clickX / rect.width) * 100;
+      const position = calculateScrubPosition(
+        e.clientX,
+        rect.left,
+        rect.width,
+        duration
+      );
+      if (!position) return;
 
-      const seekTime = (percentage / 100) * duration;
-      playerRef.current.seekTo?.(seekTime);
+      playerRef.current?.seekTo?.(position.seekTime);
 
-      setElapsedTime(Math.floor(seekTime));
-      setProgress(percentage);
+      setElapsedTime(position.elapsedTime);
+      setProgress(position.percentage);
     } catch (error) {
       console.warn("Click seek error:", error);
     }
   };
 
-  const handleBubbleMouseDown = () => {
-    setIsDragging(true);
+  const handleBubbleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    durationRef.current = duration;
+
+    const controller =
+      scrubControllerRef.current ??
+      (scrubControllerRef.current = createScrubDragController());
+
+    const started = controller.start({
+      hasPlayer: Boolean(playerRef.current),
+      duration,
+      mouseButton: e.button,
+      target: window,
+      onMove: (clientX) => {
+        if (!progressBarRef.current || !playerRef.current) return;
+
+        const rect = progressBarRef.current.getBoundingClientRect();
+        const position = calculateScrubPosition(
+          clientX,
+          rect.left,
+          rect.width,
+          durationRef.current
+        );
+        if (!position) return;
+
+        try {
+          playerRef.current.seekTo?.(position.seekTime);
+        } catch (error) {
+          console.warn("Seek during drag error:", error);
+        }
+
+        setElapsedTime(position.elapsedTime);
+        setProgress(position.percentage);
+      },
+      onDraggingChange: setIsDragging,
+    });
+
+    if (started) {
+      e.preventDefault();
+    }
   };
-
-  useEffect(() => {
-    if (!isDragging || !playerRef.current || !duration) return;
-
-    const handleMouseMove = (e: MouseEvent) => {
-      if (!progressBarRef.current || !playerRef.current) return;
-
-      const rect = progressBarRef.current.getBoundingClientRect();
-      const moveX = e.clientX - rect.left;
-      const percentage = Math.max(0, Math.min(100, (moveX / rect.width) * 100));
-
-      const seekTime = (percentage / 100) * duration;
-      try {
-        playerRef.current.seekTo?.(seekTime);
-      } catch (error) {
-        console.warn("Seek during drag error:", error);
-      }
-
-      setElapsedTime(Math.floor(seekTime));
-      setProgress(percentage);
-    };
-
-    const handleMouseUp = () => {
-      setIsDragging(false);
-    };
-
-    window.addEventListener("mousemove", handleMouseMove);
-    window.addEventListener("mouseup", handleMouseUp);
-
-    return () => {
-      window.removeEventListener("mousemove", handleMouseMove);
-      window.removeEventListener("mouseup", handleMouseUp);
-    };
-  }, [isDragging, duration]);
 
   if (!currentTrack) return null;
 

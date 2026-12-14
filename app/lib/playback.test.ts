@@ -1,12 +1,16 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
+  calculateScrubPosition,
+  canStartScrubbing,
   createPlayerInitController,
+  createScrubDragController,
   EMBED_BLOCKED_ALL_TRACKS_NOTICE,
   EMBED_BLOCKED_SINGLE_TRACK_NOTICE,
   EMBED_BLOCKED_SKIPPING_NOTICE,
   findNextUnblockedTrack,
   isEmbedBlockedError,
   resolveBlockedTrackAction,
+  ScrubDragEventTarget,
 } from "./playback";
 
 const playlist = [
@@ -380,6 +384,314 @@ describe("Playback embed-blocked helpers", () => {
       expect(attempts).toBe(1);
       expect(controller.isPending()).toBe(false);
       expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+
+  describe("Scrubber drag helpers", () => {
+    function createMockEventTarget() {
+      const listeners = new Map<string, Set<(event: Event) => void>>();
+
+      const target: ScrubDragEventTarget = {
+        addEventListener(type, listener) {
+          let set = listeners.get(type);
+          if (!set) {
+            set = new Set();
+            listeners.set(type, set);
+          }
+          set.add(listener);
+        },
+        removeEventListener(type, listener) {
+          listeners.get(type)?.delete(listener);
+        },
+      };
+
+      const dispatch = (
+        type: "mousemove" | "mouseup" | "blur",
+        event: Partial<MouseEvent> = {}
+      ) => {
+        const registered = Array.from(listeners.get(type) ?? []);
+        for (const listener of registered) {
+          listener(event as Event);
+        }
+      };
+
+      const listenerCount = (type?: "mousemove" | "mouseup" | "blur") => {
+        if (type) {
+          return listeners.get(type)?.size ?? 0;
+        }
+        let total = 0;
+        for (const set of listeners.values()) {
+          total += set.size;
+        }
+        return total;
+      };
+
+      return { target, dispatch, listenerCount };
+    }
+
+    describe("canStartScrubbing", () => {
+      it("allows primary-button scrubbing only when player is ready and duration is positive", () => {
+        expect(canStartScrubbing(true, 180)).toBe(true);
+        expect(canStartScrubbing(true, 180, 0)).toBe(true);
+        expect(canStartScrubbing(true, 0, 0)).toBe(false);
+        expect(canStartScrubbing(true, -10, 0)).toBe(false);
+        expect(canStartScrubbing(true, Number.NaN, 0)).toBe(false);
+        expect(canStartScrubbing(true, Number.POSITIVE_INFINITY, 0)).toBe(false);
+        expect(canStartScrubbing(false, 180, 0)).toBe(false);
+        expect(canStartScrubbing(true, 180, 1)).toBe(false);
+        expect(canStartScrubbing(true, 180, 2)).toBe(false);
+      });
+    });
+
+    describe("calculateScrubPosition", () => {
+      it("calculates percentage, seekTime, and floored elapsedTime", () => {
+        expect(calculateScrubPosition(150, 100, 200, 120)).toEqual({
+          percentage: 25,
+          seekTime: 30,
+          elapsedTime: 30,
+        });
+
+        expect(calculateScrubPosition(133, 100, 100, 10)).toEqual({
+          percentage: 33,
+          seekTime: 3.3000000000000003,
+          elapsedTime: 3,
+        });
+      });
+
+      it("clamps clientX outside the progress bar bounds", () => {
+        expect(calculateScrubPosition(50, 100, 200, 120)).toEqual({
+          percentage: 0,
+          seekTime: 0,
+          elapsedTime: 0,
+        });
+
+        expect(calculateScrubPosition(500, 100, 200, 120)).toEqual({
+          percentage: 100,
+          seekTime: 120,
+          elapsedTime: 120,
+        });
+      });
+
+      it("returns null when bar width or duration is non-positive or non-finite", () => {
+        expect(calculateScrubPosition(150, 100, 0, 120)).toBeNull();
+        expect(calculateScrubPosition(150, 100, -50, 120)).toBeNull();
+        expect(calculateScrubPosition(150, 100, 200, 0)).toBeNull();
+        expect(calculateScrubPosition(150, 100, 200, -10)).toBeNull();
+        expect(calculateScrubPosition(Number.NaN, 100, 200, 120)).toBeNull();
+      });
+    });
+
+    describe("createScrubDragController", () => {
+      it("does not enter dragging state or attach listeners when duration is 0", () => {
+        const controller = createScrubDragController();
+        const { target, listenerCount } = createMockEventTarget();
+        const draggingStates: boolean[] = [];
+        const onMove = vi.fn();
+
+        const started = controller.start({
+          hasPlayer: true,
+          duration: 0,
+          mouseButton: 0,
+          target,
+          onMove,
+          onDraggingChange: (dragging) => draggingStates.push(dragging),
+        });
+
+        expect(started).toBe(false);
+        expect(controller.isDragging()).toBe(false);
+        expect(draggingStates).toEqual([]);
+        expect(listenerCount()).toBe(0);
+      });
+
+      it("does not enter dragging state when player is unavailable or non-primary button is pressed", () => {
+        const controller = createScrubDragController();
+        const { target, listenerCount } = createMockEventTarget();
+        const draggingStates: boolean[] = [];
+
+        expect(
+          controller.start({
+            hasPlayer: false,
+            duration: 200,
+            mouseButton: 0,
+            target,
+            onMove: vi.fn(),
+            onDraggingChange: (dragging) => draggingStates.push(dragging),
+          })
+        ).toBe(false);
+
+        expect(
+          controller.start({
+            hasPlayer: true,
+            duration: 200,
+            mouseButton: 2,
+            target,
+            onMove: vi.fn(),
+            onDraggingChange: (dragging) => draggingStates.push(dragging),
+          })
+        ).toBe(false);
+
+        expect(controller.isDragging()).toBe(false);
+        expect(draggingStates).toEqual([]);
+        expect(listenerCount()).toBe(0);
+      });
+
+      it("handles move and mouseup lifecycle and detaches listeners on release", () => {
+        const controller = createScrubDragController();
+        const { target, dispatch, listenerCount } = createMockEventTarget();
+        const draggingStates: boolean[] = [];
+        const movedXs: number[] = [];
+
+        const started = controller.start({
+          hasPlayer: true,
+          duration: 240,
+          mouseButton: 0,
+          target,
+          onMove: (x) => movedXs.push(x),
+          onDraggingChange: (dragging) => draggingStates.push(dragging),
+        });
+
+        expect(started).toBe(true);
+        expect(controller.isDragging()).toBe(true);
+        expect(draggingStates).toEqual([true]);
+        expect(listenerCount("mousemove")).toBe(1);
+        expect(listenerCount("mouseup")).toBe(1);
+        expect(listenerCount("blur")).toBe(1);
+
+        dispatch("mousemove", { clientX: 120 });
+        dispatch("mousemove", { clientX: 180 });
+        expect(movedXs).toEqual([120, 180]);
+
+        dispatch("mouseup");
+        expect(controller.isDragging()).toBe(false);
+        expect(draggingStates).toEqual([true, false]);
+        expect(listenerCount()).toBe(0);
+
+        // Further mousemove events after release are ignored
+        dispatch("mousemove", { clientX: 220 });
+        expect(movedXs).toEqual([120, 180]);
+      });
+
+      it("releases dragging state when window loses focus (blur)", () => {
+        const controller = createScrubDragController();
+        const { target, dispatch, listenerCount } = createMockEventTarget();
+        const draggingStates: boolean[] = [];
+
+        controller.start({
+          hasPlayer: true,
+          duration: 180,
+          target,
+          onMove: vi.fn(),
+          onDraggingChange: (dragging) => draggingStates.push(dragging),
+        });
+
+        expect(controller.isDragging()).toBe(true);
+
+        dispatch("blur");
+        expect(controller.isDragging()).toBe(false);
+        expect(draggingStates).toEqual([true, false]);
+        expect(listenerCount()).toBe(0);
+      });
+
+      it("handles immediate mouseup right after start without getting stuck dragging", () => {
+        const controller = createScrubDragController();
+        const { target, dispatch, listenerCount } = createMockEventTarget();
+        const draggingStates: boolean[] = [];
+
+        const started = controller.start({
+          hasPlayer: true,
+          duration: 180,
+          target,
+          onMove: vi.fn(),
+          onDraggingChange: (dragging) => draggingStates.push(dragging),
+        });
+        dispatch("mouseup");
+
+        expect(started).toBe(true);
+        expect(controller.isDragging()).toBe(false);
+        expect(draggingStates).toEqual([true, false]);
+        expect(listenerCount()).toBe(0);
+      });
+
+      it("still releases on mouseup even if duration resets to 0 mid-drag", () => {
+        const controller = createScrubDragController();
+        const { target, dispatch, listenerCount } = createMockEventTarget();
+        const draggingStates: boolean[] = [];
+        let currentDuration = 200;
+        const seekTimes: number[] = [];
+
+        controller.start({
+          hasPlayer: true,
+          duration: currentDuration,
+          target,
+          onMove: (clientX) => {
+            const pos = calculateScrubPosition(clientX, 0, 100, currentDuration);
+            if (pos) seekTimes.push(pos.seekTime);
+          },
+          onDraggingChange: (dragging) => draggingStates.push(dragging),
+        });
+
+        dispatch("mousemove", { clientX: 50 });
+        expect(seekTimes).toEqual([100]);
+
+        // Duration drops to 0 mid-drag
+        currentDuration = 0;
+        dispatch("mousemove", { clientX: 75 });
+        expect(seekTimes).toEqual([100]);
+
+        dispatch("mouseup");
+        expect(controller.isDragging()).toBe(false);
+        expect(draggingStates).toEqual([true, false]);
+        expect(listenerCount()).toBe(0);
+      });
+
+      it("cleans up active listeners on cancel and avoids listener leaks on repeated start", () => {
+        const controller = createScrubDragController();
+        const { target, dispatch, listenerCount } = createMockEventTarget();
+        const draggingStates: boolean[] = [];
+
+        controller.start({
+          hasPlayer: true,
+          duration: 200,
+          target,
+          onMove: vi.fn(),
+          onDraggingChange: (dragging) => draggingStates.push(dragging),
+        });
+
+        // Ignoring invalid secondary click while dragging does not cancel active drag
+        expect(
+          controller.start({
+            hasPlayer: true,
+            duration: 200,
+            mouseButton: 2,
+            target,
+            onMove: vi.fn(),
+            onDraggingChange: (dragging) => draggingStates.push(dragging),
+          })
+        ).toBe(false);
+        expect(controller.isDragging()).toBe(true);
+        expect(listenerCount()).toBe(3);
+
+        // Starting again replaces existing listeners without leaking
+        expect(
+          controller.start({
+            hasPlayer: true,
+            duration: 200,
+            target,
+            onMove: vi.fn(),
+            onDraggingChange: (dragging) => draggingStates.push(dragging),
+          })
+        ).toBe(true);
+        expect(listenerCount()).toBe(3);
+
+        controller.cancel();
+        expect(controller.isDragging()).toBe(false);
+        expect(listenerCount()).toBe(0);
+
+        // Repeated cancel and post-cancel events are safe no-ops
+        controller.cancel();
+        dispatch("mouseup");
+        expect(draggingStates).toEqual([true, true, false]);
+      });
     });
   });
 });

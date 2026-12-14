@@ -59,6 +59,7 @@ export default function PomodoroTimer() {
                 cy="100"
                 r="90"
                 fill="none"
+                stroke={isWork ? "#60a5fa" : "#a78bfa"}
                 strokeWidth="8"
                 strokeDasharray={circumference}
                 strokeDashoffset={strokeDashoffset}

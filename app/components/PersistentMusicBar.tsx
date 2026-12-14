@@ -4,10 +4,13 @@ import { useMusic } from "@/app/context/MusicContext";
 import { useState, useEffect, useRef, useCallback, useSyncExternalStore } from "react";
 import { Track } from "@/app/types";
 import {
+  createPlaybackStateSyncController,
   createPlayerInitController,
   isEmbedBlockedError,
+  PlaybackStateSyncController,
   PlayerInitAttemptResult,
   PlayerInitController,
+  readPlayerState,
   resolveBlockedTrackAction,
   startProgressPolling,
 } from "@/app/lib/playback";
@@ -24,6 +27,7 @@ type YouTubePlayer = {
   destroy?: () => void;
   getCurrentTime?: () => number;
   getDuration?: () => number;
+  getPlayerState?: () => number;
   seekTo?: (seconds: number) => void;
 
 };
@@ -122,6 +126,7 @@ export default function PersistentMusicBar() {
   const skipTimeoutRef = useRef<number | null>(null);
   const queuedSkipVideoIdRef = useRef<string | null>(null);
   const playerInitControllerRef = useRef<PlayerInitController | null>(null);
+  const playbackSyncControllerRef = useRef<PlaybackStateSyncController | null>(null);
 
   const toggleFullscreen = async () => {
     try {
@@ -183,6 +188,40 @@ export default function PersistentMusicBar() {
     setIsPlaying(playing);
   }, [setIsPlaying]);
 
+  const requestPlaybackRef = useRef(requestPlayback);
+
+  useEffect(() => {
+    requestPlaybackRef.current = requestPlayback;
+  }, [requestPlayback]);
+
+  const getPlaybackSyncController = useCallback(() => {
+    if (!playbackSyncControllerRef.current) {
+      playbackSyncControllerRef.current = createPlaybackStateSyncController({
+        isPlaying: () => isPlayingRef.current,
+        isSkipPending: () =>
+          skipTimeoutRef.current !== null || queuedSkipVideoIdRef.current !== null,
+        getPlayer: () => playerRef.current,
+        onPlaying: () => {
+          setIsPlayerReady(true);
+          requestPlaybackRef.current(true);
+        },
+        onPaused: () => {
+          requestPlaybackRef.current(false);
+        },
+        onEnded: () => {
+          if (!playerRef.current) return;
+          try {
+            playNextRef.current();
+          } catch (e) {
+            console.warn("State change error:", e);
+          }
+        },
+      });
+    }
+
+    return playbackSyncControllerRef.current;
+  }, []);
+
   useEffect(() => {
     currentTrackRef.current = currentTrack;
   }, [currentTrack]);
@@ -195,6 +234,7 @@ export default function PersistentMusicBar() {
   useEffect(() => {
     const handleRouteChange = () => {
       isNavigatingRef.current = true;
+      playbackSyncControllerRef.current?.cancel();
 
       // Safely pause player before navigation
       if (playerRef.current) {
@@ -259,9 +299,12 @@ export default function PersistentMusicBar() {
 
     if (resolution.action === "stop") {
       queuedSkipVideoIdRef.current = null;
+      getPlaybackSyncController().markPlaybackStopped();
       requestPlayback(false);
       return;
     }
+
+    getPlaybackSyncController().markPlaybackTransition();
 
     if (delayMs > 0) {
       skipTimeoutRef.current = window.setTimeout(() => {
@@ -280,6 +323,7 @@ export default function PersistentMusicBar() {
         );
 
         if (latestResolution.action === "skip") {
+          getPlaybackSyncController().markPlaybackTransition();
           queuedSkipVideoIdRef.current = latestResolution.nextTrack.videoId;
           setCurrentTrackRef.current(latestResolution.nextTrack);
         } else {
@@ -288,6 +332,7 @@ export default function PersistentMusicBar() {
             videoId: blockedVideoId,
             message: latestResolution.notice,
           });
+          getPlaybackSyncController().markPlaybackStopped();
           requestPlayback(false);
         }
       }, delayMs);
@@ -296,7 +341,7 @@ export default function PersistentMusicBar() {
 
     queuedSkipVideoIdRef.current = resolution.nextTrack.videoId;
     setCurrentTrackRef.current(resolution.nextTrack);
-  }, [clearPendingSkipTimeout, requestPlayback]);
+  }, [clearPendingSkipTimeout, getPlaybackSyncController, requestPlayback]);
 
   const handlePlayerError = useCallback((errorCode: number) => {
     if (isNavigatingRef.current) return;
@@ -316,8 +361,9 @@ export default function PersistentMusicBar() {
       videoId: failedTrack?.videoId ?? "",
       message: "This track could not be played.",
     });
+    getPlaybackSyncController().markPlaybackStopped();
     requestPlayback(false);
-  }, [clearPendingSkipTimeout, requestPlayback, skipOrStopBlockedTrack]);
+  }, [clearPendingSkipTimeout, getPlaybackSyncController, requestPlayback, skipOrStopBlockedTrack]);
 
   const cancelPendingPlayerInit = useCallback(() => {
     playerInitControllerRef.current?.cancel();
@@ -370,8 +416,10 @@ export default function PersistentMusicBar() {
               if (playerRef.current && selectedTrack?.videoId && !isNavigatingRef.current) {
                 try {
                   if (isPlayingRef.current) {
+                    getPlaybackSyncController().markPlaybackTransition();
                     playerRef.current.loadVideoById(selectedTrack.videoId);
                   } else {
+                    getPlaybackSyncController().markPlaybackStopped();
                     playerRef.current.cueVideoById?.(selectedTrack.videoId);
                   }
                 } catch (e) {
@@ -381,28 +429,7 @@ export default function PersistentMusicBar() {
             },
             onStateChange: (e) => {
               if (isNavigatingRef.current || playerRef.current !== createdPlayer) return;
-
-              if (e.data === youtube.PlayerState.PLAYING) {
-                setIsPlayerReady(true);
-                requestPlayback(true);
-                return;
-              }
-
-              if (
-                e.data === youtube.PlayerState.CUED ||
-                e.data === youtube.PlayerState.UNSTARTED ||
-                e.data === youtube.PlayerState.BUFFERING
-              ) {
-                return;
-              }
-
-              if (e.data === youtube.PlayerState.ENDED && playerRef.current) {
-                try {
-                  playNextRef.current();
-                } catch (e) {
-                  console.warn("State change error:", e);
-                }
-              }
+              getPlaybackSyncController().handleStateChange(e.data, youtube.PlayerState);
             },
             onError: (e) => {
               if (playerRef.current !== createdPlayer) return;
@@ -422,7 +449,7 @@ export default function PersistentMusicBar() {
     };
 
     controller.start(checkAndInit);
-  }, [handlePlayerError, requestPlayback]);
+  }, [getPlaybackSyncController, handlePlayerError]);
 
   // Load YouTube script and create player container outside React tree
   useEffect(() => {
@@ -556,14 +583,16 @@ export default function PersistentMusicBar() {
     try {
       console.log("Loading:", currentTrack.videoId);
       if (isPlayingRef.current) {
+        getPlaybackSyncController().markPlaybackTransition();
         playerRef.current.loadVideoById(currentTrack.videoId);
       } else {
+        getPlaybackSyncController().markPlaybackStopped();
         playerRef.current.cueVideoById?.(currentTrack.videoId);
       }
     } catch (e) {
       console.warn("Load error:", e);
     }
-  }, [clearPendingSkipTimeout, currentTrack?.videoId, skipOrStopBlockedTrack]);
+  }, [clearPendingSkipTimeout, currentTrack?.videoId, getPlaybackSyncController, skipOrStopBlockedTrack]);
 
   // Control playback
   useEffect(() => {
@@ -577,16 +606,27 @@ export default function PersistentMusicBar() {
       return;
     }
 
+    const playerState = readPlayerState(playerRef.current);
+    const youtubeStates = window.YT?.PlayerState;
+
     try {
       if (isPlaying) {
+        if (youtubeStates && playerState === youtubeStates.PLAYING) {
+          return;
+        }
+        getPlaybackSyncController().markPlaybackTransition();
         playerRef.current.playVideo?.();
       } else {
+        getPlaybackSyncController().markPlaybackStopped();
+        if (youtubeStates && playerState === youtubeStates.PAUSED) {
+          return;
+        }
         playerRef.current.pauseVideo?.();
       }
     } catch (e) {
       console.warn("Play/pause error:", e);
     }
-  }, [isPlaying, skipOrStopBlockedTrack]);
+  }, [getPlaybackSyncController, isPlaying, skipOrStopBlockedTrack]);
 
   // Update progress and duration
   useEffect(() => {
@@ -608,6 +648,7 @@ export default function PersistentMusicBar() {
     return () => {
       cancelPendingPlayerInit();
       clearPendingSkipTimeout();
+      playbackSyncControllerRef.current?.cancel();
       if (playerRef.current) {
         try {
           playerRef.current.stopVideo?.();
@@ -643,6 +684,9 @@ export default function PersistentMusicBar() {
       const percentage = (clickX / rect.width) * 100;
 
       const seekTime = (percentage / 100) * duration;
+      if (isPlayingRef.current) {
+        getPlaybackSyncController().markPlaybackTransition();
+      }
       playerRef.current.seekTo?.(seekTime);
 
       setElapsedTime(Math.floor(seekTime));
@@ -668,6 +712,9 @@ export default function PersistentMusicBar() {
 
       const seekTime = (percentage / 100) * duration;
       try {
+        if (isPlayingRef.current) {
+          getPlaybackSyncController().markPlaybackTransition();
+        }
         playerRef.current.seekTo?.(seekTime);
       } catch (error) {
         console.warn("Seek during drag error:", error);
@@ -688,7 +735,7 @@ export default function PersistentMusicBar() {
       window.removeEventListener("mousemove", handleMouseMove);
       window.removeEventListener("mouseup", handleMouseUp);
     };
-  }, [isDragging, duration]);
+  }, [isDragging, duration, getPlaybackSyncController]);
 
   if (!currentTrack) return null;
 

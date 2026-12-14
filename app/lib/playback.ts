@@ -81,3 +81,74 @@ export function resolveBlockedTrackAction<T extends { videoId: string }>(
     notice,
   };
 }
+
+export type PlayerInitAttemptResult = "initialized" | "retry" | "abort";
+
+export interface PlayerInitController {
+  start: (attemptInit: () => PlayerInitAttemptResult) => void;
+  cancel: () => void;
+  isPending: () => boolean;
+}
+
+export function createPlayerInitController(
+  retryDelayMs: number = 100
+): PlayerInitController {
+  let retryTimeoutId: ReturnType<typeof setTimeout> | null = null;
+  let isRunning = false;
+  let latestAttempt: (() => PlayerInitAttemptResult) | null = null;
+
+  const clearRetryTimeout = () => {
+    if (retryTimeoutId !== null) {
+      clearTimeout(retryTimeoutId);
+      retryTimeoutId = null;
+    }
+  };
+
+  const cancel = () => {
+    clearRetryTimeout();
+    isRunning = false;
+    latestAttempt = null;
+  };
+
+  const runAttempt = () => {
+    retryTimeoutId = null;
+
+    if (!isRunning || !latestAttempt) {
+      return;
+    }
+
+    let status: PlayerInitAttemptResult;
+    try {
+      status = latestAttempt();
+    } catch (error) {
+      isRunning = false;
+      latestAttempt = null;
+      throw error;
+    }
+
+    if (status === "retry" && isRunning) {
+      retryTimeoutId = setTimeout(runAttempt, retryDelayMs);
+      return;
+    }
+
+    isRunning = false;
+    latestAttempt = null;
+  };
+
+  const start = (attemptInit: () => PlayerInitAttemptResult) => {
+    latestAttempt = attemptInit;
+
+    if (isRunning || retryTimeoutId !== null) {
+      return;
+    }
+
+    isRunning = true;
+    runAttempt();
+  };
+
+  return {
+    start,
+    cancel,
+    isPending: () => isRunning || retryTimeoutId !== null,
+  };
+}

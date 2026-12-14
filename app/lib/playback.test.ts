@@ -1,5 +1,6 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
+  createPlayerInitController,
   EMBED_BLOCKED_ALL_TRACKS_NOTICE,
   EMBED_BLOCKED_SINGLE_TRACK_NOTICE,
   EMBED_BLOCKED_SKIPPING_NOTICE,
@@ -176,6 +177,209 @@ describe("Playback embed-blocked helpers", () => {
         nextTrack: null,
         notice: EMBED_BLOCKED_ALL_TRACKS_NOTICE,
       });
+    });
+  });
+
+  describe("createPlayerInitController", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("deduplicates concurrent polling loops and creates only one player instance when called multiple times before YT API loads", () => {
+      const controller = createPlayerInitController(100);
+      let apiReady = false;
+      let playerInstance: { id: number } | null = null;
+      let playerConstructorCalls = 0;
+      let attemptCalls = 0;
+
+      const initializePlayer = () => {
+        if (playerInstance) return;
+
+        controller.start(() => {
+          attemptCalls += 1;
+          if (playerInstance) return "initialized";
+          if (!apiReady) return "retry";
+
+          playerConstructorCalls += 1;
+          playerInstance = { id: playerConstructorCalls };
+          return "initialized";
+        });
+      };
+
+      // Trigger initialization multiple times while YT API is still loading
+      initializePlayer();
+      initializePlayer();
+      initializePlayer();
+
+      expect(attemptCalls).toBe(1);
+      expect(vi.getTimerCount()).toBe(1);
+      expect(controller.isPending()).toBe(true);
+
+      // Advance one polling interval; still only one polling loop should tick
+      vi.advanceTimersByTime(100);
+      expect(attemptCalls).toBe(2);
+      expect(vi.getTimerCount()).toBe(1);
+
+      // Another call mid-poll must not spawn a second polling loop
+      initializePlayer();
+      expect(attemptCalls).toBe(2);
+      expect(vi.getTimerCount()).toBe(1);
+
+      // YT API finishes loading before the next tick
+      apiReady = true;
+      vi.advanceTimersByTime(100);
+
+      expect(attemptCalls).toBe(3);
+      expect(playerConstructorCalls).toBe(1);
+      expect(playerInstance).toEqual({ id: 1 });
+      expect(controller.isPending()).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Further timer ticks and calls do not create duplicate players
+      vi.advanceTimersByTime(500);
+      initializePlayer();
+      expect(playerConstructorCalls).toBe(1);
+      expect(attemptCalls).toBe(3);
+    });
+
+    it("stops polling without creating a duplicate player if a player already exists before the next tick", () => {
+      const controller = createPlayerInitController(100);
+      let apiReady = false;
+      let playerInstance: { id: number } | null = null;
+      let playerConstructorCalls = 0;
+
+      controller.start(() => {
+        if (playerInstance) return "initialized";
+        if (!apiReady) return "retry";
+
+        playerConstructorCalls += 1;
+        playerInstance = { id: playerConstructorCalls };
+        return "initialized";
+      });
+
+      expect(controller.isPending()).toBe(true);
+      expect(vi.getTimerCount()).toBe(1);
+
+      // Both API and player become available before the scheduled retry fires
+      apiReady = true;
+      playerInstance = { id: 99 };
+      vi.advanceTimersByTime(100);
+
+      expect(playerConstructorCalls).toBe(0);
+      expect(playerInstance).toEqual({ id: 99 });
+      expect(controller.isPending()).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("uses the latest attempt callback when start is called again while polling", () => {
+      const controller = createPlayerInitController(100);
+      let apiReady = false;
+      const calls: string[] = [];
+
+      controller.start(() => {
+        calls.push("first");
+        return apiReady ? "initialized" : "retry";
+      });
+
+      controller.start(() => {
+        calls.push("second");
+        return apiReady ? "initialized" : "retry";
+      });
+
+      expect(calls).toEqual(["first"]);
+      expect(vi.getTimerCount()).toBe(1);
+
+      apiReady = true;
+      vi.advanceTimersByTime(100);
+
+      expect(calls).toEqual(["first", "second"]);
+      expect(controller.isPending()).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("cancels pending retry timers on cleanup and supports re-initialization after remount", () => {
+      const controller = createPlayerInitController(100);
+      let attempts = 0;
+
+      controller.start(() => {
+        attempts += 1;
+        return "retry";
+      });
+
+      expect(attempts).toBe(1);
+      expect(controller.isPending()).toBe(true);
+      expect(vi.getTimerCount()).toBe(1);
+
+      controller.cancel();
+      expect(controller.isPending()).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+
+      vi.advanceTimersByTime(500);
+      expect(attempts).toBe(1);
+
+      // Remount / subsequent start works cleanly
+      controller.start(() => {
+        attempts += 1;
+        return "initialized";
+      });
+      expect(attempts).toBe(2);
+      expect(controller.isPending()).toBe(false);
+    });
+
+    it("resets pending state on abort or error so a subsequent start can retry", () => {
+      const controller = createPlayerInitController(100);
+      let attempts = 0;
+
+      controller.start(() => {
+        attempts += 1;
+        return "abort";
+      });
+
+      expect(attempts).toBe(1);
+      expect(controller.isPending()).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+
+      expect(() =>
+        controller.start(() => {
+          attempts += 1;
+          throw new Error("boom");
+        })
+      ).toThrow("boom");
+
+      expect(attempts).toBe(2);
+      expect(controller.isPending()).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+
+      controller.start(() => {
+        attempts += 1;
+        return "initialized";
+      });
+
+      expect(attempts).toBe(3);
+      expect(controller.isPending()).toBe(false);
+    });
+
+    it("ignores re-entrant start calls and honors synchronous cancel during an attempt", () => {
+      const controller = createPlayerInitController(100);
+      let attempts = 0;
+
+      controller.start(() => {
+        attempts += 1;
+        controller.start(() => {
+          attempts += 10;
+          return "initialized";
+        });
+        controller.cancel();
+        return "retry";
+      });
+
+      expect(attempts).toBe(1);
+      expect(controller.isPending()).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
     });
   });
 });

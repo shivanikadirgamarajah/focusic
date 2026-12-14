@@ -3,7 +3,13 @@
 import { useMusic } from "@/app/context/MusicContext";
 import { useState, useEffect, useRef, useCallback, useSyncExternalStore } from "react";
 import { Track } from "@/app/types";
-import { isEmbedBlockedError, resolveBlockedTrackAction } from "@/app/lib/playback";
+import {
+  createPlayerInitController,
+  isEmbedBlockedError,
+  PlayerInitAttemptResult,
+  PlayerInitController,
+  resolveBlockedTrackAction,
+} from "@/app/lib/playback";
 
 const likedSongsUpdatedEvent = "focusic:likedSongsUpdated";
 
@@ -14,6 +20,7 @@ type YouTubePlayer = {
   pauseVideo?: () => void;
   playVideo?: () => void;
   stopVideo?: () => void;
+  destroy?: () => void;
   getCurrentTime?: () => number;
   getDuration?: () => number;
   seekTo?: (seconds: number) => void;
@@ -112,6 +119,7 @@ export default function PersistentMusicBar() {
   const blockedVideoIdsRef = useRef(new Set<string>());
   const skipTimeoutRef = useRef<number | null>(null);
   const queuedSkipVideoIdRef = useRef<string | null>(null);
+  const playerInitControllerRef = useRef<PlayerInitController | null>(null);
 
   const toggleFullscreen = async () => {
     try {
@@ -309,21 +317,33 @@ export default function PersistentMusicBar() {
     requestPlayback(false);
   }, [clearPendingSkipTimeout, requestPlayback, skipOrStopBlockedTrack]);
 
+  const cancelPendingPlayerInit = useCallback(() => {
+    playerInitControllerRef.current?.cancel();
+  }, []);
+
   // Initialize player on demand
   const initializePlayer = useCallback(() => {
     if (playerRef.current) return; // Already initialized
 
+    const controller =
+      playerInitControllerRef.current ??
+      (playerInitControllerRef.current = createPlayerInitController(100));
+
     // Wait for YouTube API to be available
-    const checkAndInit = () => {
-      if (!window.YT?.Player) {
-        setTimeout(checkAndInit, 100); // Retry after 100ms
-        return;
+    const checkAndInit = (): PlayerInitAttemptResult => {
+      if (playerRef.current) {
+        return "initialized";
+      }
+
+      const youtube = window.YT;
+      if (!youtube?.Player) {
+        return "retry";
       }
 
       const container = document.getElementById('youtube-player-container');
-      if (!container) return;
-      const youtube = window.YT;
-      if (!youtube?.Player) return;
+      if (!container) {
+        return "abort";
+      }
 
       try {
         playerRef.current = new youtube.Player('youtube-player-container', {
@@ -384,13 +404,15 @@ export default function PersistentMusicBar() {
           }
         });
         console.log("✅ Player initialized on demand");
+        return "initialized";
       } catch (error) {
         console.error("Player init error:", error);
         playerRef.current = null;
+        return "abort";
       }
     };
 
-    checkAndInit();
+    controller.start(checkAndInit);
   }, [handlePlayerError, requestPlayback]);
 
   // Load YouTube script and create player container outside React tree
@@ -584,6 +606,7 @@ export default function PersistentMusicBar() {
   // Cleanup on unmount
   useEffect(() => {
     return () => {
+      cancelPendingPlayerInit();
       clearPendingSkipTimeout();
       if (playerRef.current) {
         try {
@@ -591,10 +614,15 @@ export default function PersistentMusicBar() {
         } catch {
           // Ignore errors during cleanup
         }
+        try {
+          playerRef.current.destroy?.();
+        } catch {
+          // Ignore errors during cleanup
+        }
       }
       playerRef.current = null;
     };
-  }, [clearPendingSkipTimeout]);
+  }, [cancelPendingPlayerInit, clearPendingSkipTimeout]);
 
   const formatTime = (seconds: number) => {
     const mins = Math.floor(seconds / 60);

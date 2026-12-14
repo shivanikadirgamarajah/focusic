@@ -210,3 +210,180 @@ export function startProgressPolling(
     clearInterval(intervalId);
   };
 }
+
+export interface YouTubePlayerStates {
+  UNSTARTED: number;
+  ENDED: number;
+  PLAYING: number;
+  PAUSED: number;
+  BUFFERING: number;
+  CUED: number;
+}
+
+export interface PlayerStateReader {
+  getPlayerState?: () => number;
+}
+
+export function readPlayerState(
+  player: PlayerStateReader | null | undefined
+): number | null {
+  if (!player?.getPlayerState) {
+    return null;
+  }
+
+  try {
+    const state = player.getPlayerState();
+    return typeof state === "number" && Number.isFinite(state) ? state : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface PlaybackStateSyncOptions {
+  isPlaying: () => boolean;
+  isSkipPending?: () => boolean;
+  getPlayer?: () => PlayerStateReader | null | undefined;
+  onPlaying: () => void;
+  onPaused: () => void;
+  onEnded: () => void;
+  pauseConfirmDelayMs?: number;
+  transitionWindowMs?: number;
+}
+
+export interface PlaybackStateSyncController {
+  markPlaybackTransition: () => void;
+  markPlaybackStopped: () => void;
+  handleStateChange: (state: number, playerStates: YouTubePlayerStates) => void;
+  cancel: () => void;
+}
+
+export function createPlaybackStateSyncController({
+  isPlaying,
+  isSkipPending = () => false,
+  getPlayer,
+  onPlaying,
+  onPaused,
+  onEnded,
+  pauseConfirmDelayMs = 400,
+  transitionWindowMs = 1000,
+}: PlaybackStateSyncOptions): PlaybackStateSyncController {
+  let transitionTimeoutId: ReturnType<typeof setTimeout> | null = null;
+  let pauseConfirmTimeoutId: ReturnType<typeof setTimeout> | null = null;
+  let transitionPending = false;
+
+  const clearTransitionWindow = () => {
+    if (transitionTimeoutId !== null) {
+      clearTimeout(transitionTimeoutId);
+      transitionTimeoutId = null;
+    }
+    transitionPending = false;
+  };
+
+  const clearPauseConfirm = () => {
+    if (pauseConfirmTimeoutId !== null) {
+      clearTimeout(pauseConfirmTimeoutId);
+      pauseConfirmTimeoutId = null;
+    }
+  };
+
+  const cancel = () => {
+    clearTransitionWindow();
+    clearPauseConfirm();
+  };
+
+  const markPlaybackTransition = () => {
+    clearPauseConfirm();
+    clearTransitionWindow();
+    transitionPending = true;
+    transitionTimeoutId = setTimeout(() => {
+      transitionTimeoutId = null;
+      transitionPending = false;
+    }, transitionWindowMs);
+  };
+
+  const markPlaybackStopped = () => {
+    cancel();
+  };
+
+  const handleStateChange = (
+    state: number,
+    playerStates: YouTubePlayerStates
+  ) => {
+    if (state === playerStates.PLAYING) {
+      cancel();
+      onPlaying();
+      return;
+    }
+
+    if (
+      state === playerStates.UNSTARTED ||
+      state === playerStates.BUFFERING
+    ) {
+      clearPauseConfirm();
+      return;
+    }
+
+    if (state === playerStates.CUED) {
+      return;
+    }
+
+    if (state === playerStates.PAUSED) {
+      if (!isPlaying()) {
+        cancel();
+        return;
+      }
+
+      if (isSkipPending()) {
+        clearPauseConfirm();
+        return;
+      }
+
+      if (!transitionPending) {
+        clearPauseConfirm();
+        onPaused();
+        return;
+      }
+
+      if (pauseConfirmTimeoutId !== null) {
+        return;
+      }
+
+      pauseConfirmTimeoutId = setTimeout(() => {
+        pauseConfirmTimeoutId = null;
+
+        if (!isPlaying() || isSkipPending()) {
+          return;
+        }
+
+        const liveState = readPlayerState(getPlayer?.());
+        if (
+          liveState === playerStates.PLAYING ||
+          liveState === playerStates.BUFFERING ||
+          liveState === playerStates.UNSTARTED ||
+          liveState === playerStates.ENDED
+        ) {
+          if (liveState === playerStates.PLAYING) {
+            clearTransitionWindow();
+          }
+          return;
+        }
+
+        clearTransitionWindow();
+        onPaused();
+      }, pauseConfirmDelayMs);
+      return;
+    }
+
+    if (state === playerStates.ENDED) {
+      cancel();
+      onEnded();
+    }
+  };
+
+  return {
+    markPlaybackTransition,
+    markPlaybackStopped,
+    handleStateChange,
+    cancel,
+  };
+}

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
+  createPlaybackStateSyncController,
   createPlayerInitController,
   EMBED_BLOCKED_ALL_TRACKS_NOTICE,
   EMBED_BLOCKED_SINGLE_TRACK_NOTICE,
@@ -9,8 +10,10 @@ import {
   PlaybackProgressPlayer,
   PlaybackProgressSnapshot,
   readPlaybackProgress,
+  readPlayerState,
   resolveBlockedTrackAction,
   startProgressPolling,
+  YouTubePlayerStates,
 } from "./playback";
 
 const playlist = [
@@ -544,6 +547,316 @@ describe("Playback embed-blocked helpers", () => {
       ]);
 
       stopPolling();
+    });
+  });
+
+  describe("readPlayerState", () => {
+    it("returns null when player or getPlayerState is missing or throws", () => {
+      expect(readPlayerState(null)).toBeNull();
+      expect(readPlayerState(undefined)).toBeNull();
+      expect(readPlayerState({})).toBeNull();
+      expect(
+        readPlayerState({
+          getPlayerState: () => {
+            throw new Error("not ready");
+          },
+        })
+      ).toBeNull();
+      expect(
+        readPlayerState({
+          getPlayerState: () => Number.NaN,
+        })
+      ).toBeNull();
+    });
+
+    it("returns the numeric YouTube player state when available", () => {
+      expect(readPlayerState({ getPlayerState: () => 1 })).toBe(1);
+      expect(readPlayerState({ getPlayerState: () => 2 })).toBe(2);
+      expect(readPlayerState({ getPlayerState: () => -1 })).toBe(-1);
+    });
+  });
+
+  describe("createPlaybackStateSyncController", () => {
+    const playerStates: YouTubePlayerStates = {
+      UNSTARTED: -1,
+      ENDED: 0,
+      PLAYING: 1,
+      PAUSED: 2,
+      BUFFERING: 3,
+      CUED: 5,
+    };
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("immediately syncs isPlaying to false on external PAUSED during steady-state playback", () => {
+      let isPlaying = true;
+      let liveState = playerStates.PLAYING;
+      const onPlaying = vi.fn(() => {
+        isPlaying = true;
+      });
+      const onPaused = vi.fn(() => {
+        isPlaying = false;
+      });
+      const onEnded = vi.fn();
+
+      const controller = createPlaybackStateSyncController({
+        isPlaying: () => isPlaying,
+        getPlayer: () => ({ getPlayerState: () => liveState }),
+        onPlaying,
+        onPaused,
+        onEnded,
+      });
+
+      // Confirm active playback
+      controller.handleStateChange(playerStates.PLAYING, playerStates);
+      expect(onPlaying).toHaveBeenCalledTimes(1);
+
+      // YouTube/browser pauses playback externally
+      liveState = playerStates.PAUSED;
+      controller.handleStateChange(playerStates.PAUSED, playerStates);
+
+      expect(onPaused).toHaveBeenCalledTimes(1);
+      expect(isPlaying).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // External resume sets playing back to true
+      liveState = playerStates.PLAYING;
+      controller.handleStateChange(playerStates.PLAYING, playerStates);
+
+      expect(onPlaying).toHaveBeenCalledTimes(2);
+      expect(isPlaying).toBe(true);
+    });
+
+    it("ignores PAUSED when playback is already paused", () => {
+      const onPaused = vi.fn();
+      const controller = createPlaybackStateSyncController({
+        isPlaying: () => false,
+        onPlaying: vi.fn(),
+        onPaused,
+        onEnded: vi.fn(),
+      });
+
+      controller.handleStateChange(playerStates.PAUSED, playerStates);
+
+      expect(onPaused).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("does not break autoplay when loadVideoById emits a transient PAUSED before loading the next track", () => {
+      let isPlaying = true;
+      let liveState = playerStates.PLAYING;
+      const onPlaying = vi.fn(() => {
+        isPlaying = true;
+      });
+      const onPaused = vi.fn(() => {
+        isPlaying = false;
+      });
+
+      const controller = createPlaybackStateSyncController({
+        isPlaying: () => isPlaying,
+        getPlayer: () => ({ getPlayerState: () => liveState }),
+        onPlaying,
+        onPaused,
+        onEnded: vi.fn(),
+        pauseConfirmDelayMs: 400,
+        transitionWindowMs: 1000,
+      });
+
+      // Switch track while playing
+      controller.markPlaybackTransition();
+
+      // Outgoing track emits transient PAUSED
+      liveState = playerStates.PAUSED;
+      controller.handleStateChange(playerStates.PAUSED, playerStates);
+      expect(onPaused).not.toHaveBeenCalled();
+      expect(isPlaying).toBe(true);
+
+      // New track moves into UNSTARTED -> BUFFERING -> PLAYING
+      vi.advanceTimersByTime(50);
+      liveState = playerStates.UNSTARTED;
+      controller.handleStateChange(playerStates.UNSTARTED, playerStates);
+
+      vi.advanceTimersByTime(100);
+      liveState = playerStates.BUFFERING;
+      controller.handleStateChange(playerStates.BUFFERING, playerStates);
+
+      // Slow buffering past transition window should never falsely pause
+      vi.advanceTimersByTime(2000);
+      expect(onPaused).not.toHaveBeenCalled();
+      expect(isPlaying).toBe(true);
+
+      liveState = playerStates.PLAYING;
+      controller.handleStateChange(playerStates.PLAYING, playerStates);
+
+      expect(onPaused).not.toHaveBeenCalled();
+      expect(onPlaying).toHaveBeenCalledTimes(1);
+      expect(isPlaying).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("syncs isPlaying to false if browser blocks autoplay and player remains PAUSED after loadVideoById", () => {
+      let isPlaying = true;
+      let liveState = playerStates.PAUSED;
+      const onPaused = vi.fn(() => {
+        isPlaying = false;
+      });
+
+      const controller = createPlaybackStateSyncController({
+        isPlaying: () => isPlaying,
+        getPlayer: () => ({ getPlayerState: () => liveState }),
+        onPlaying: vi.fn(),
+        onPaused,
+        onEnded: vi.fn(),
+        pauseConfirmDelayMs: 400,
+        transitionWindowMs: 1000,
+      });
+
+      controller.markPlaybackTransition();
+
+      // Browser blocks autoplay after buffering and leaves player PAUSED
+      liveState = playerStates.BUFFERING;
+      controller.handleStateChange(playerStates.BUFFERING, playerStates);
+
+      vi.advanceTimersByTime(100);
+      liveState = playerStates.PAUSED;
+      controller.handleStateChange(playerStates.PAUSED, playerStates);
+
+      // Repeated PAUSED events should not push confirmation out indefinitely
+      vi.advanceTimersByTime(200);
+      controller.handleStateChange(playerStates.PAUSED, playerStates);
+      expect(onPaused).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(200);
+      expect(onPaused).toHaveBeenCalledTimes(1);
+      expect(isPlaying).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("handles transient PAUSED during seekTo and restores immediate external pause once transition window expires", () => {
+      let isPlaying = true;
+      let liveState = playerStates.PLAYING;
+      const onPaused = vi.fn(() => {
+        isPlaying = false;
+      });
+
+      const controller = createPlaybackStateSyncController({
+        isPlaying: () => isPlaying,
+        getPlayer: () => ({ getPlayerState: () => liveState }),
+        onPlaying: vi.fn(),
+        onPaused,
+        onEnded: vi.fn(),
+        pauseConfirmDelayMs: 400,
+        transitionWindowMs: 1000,
+      });
+
+      // Seek within buffered region emits no state changes
+      controller.markPlaybackTransition();
+      vi.advanceTimersByTime(1000);
+
+      // Later external pause triggers immediately with zero delay
+      liveState = playerStates.PAUSED;
+      controller.handleStateChange(playerStates.PAUSED, playerStates);
+      expect(onPaused).toHaveBeenCalledTimes(1);
+      expect(isPlaying).toBe(false);
+    });
+
+    it("does not call onPaused when confirm timer checks live player state and sees playback recovered", () => {
+      let isPlaying = true;
+      let liveState = playerStates.PAUSED;
+      const onPaused = vi.fn(() => {
+        isPlaying = false;
+      });
+
+      const controller = createPlaybackStateSyncController({
+        isPlaying: () => isPlaying,
+        getPlayer: () => ({ getPlayerState: () => liveState }),
+        onPlaying: vi.fn(),
+        onPaused,
+        onEnded: vi.fn(),
+        pauseConfirmDelayMs: 400,
+      });
+
+      controller.markPlaybackTransition();
+      controller.handleStateChange(playerStates.PAUSED, playerStates);
+
+      // Live player already resumed before the confirmation timer fires
+      liveState = playerStates.PLAYING;
+      vi.advanceTimersByTime(400);
+
+      expect(onPaused).not.toHaveBeenCalled();
+      expect(isPlaying).toBe(true);
+    });
+
+    it("ignores PAUSED while an embed-blocked track skip is pending", () => {
+      let isPlaying = true;
+      let skipPending = true;
+      const onPaused = vi.fn(() => {
+        isPlaying = false;
+      });
+
+      const controller = createPlaybackStateSyncController({
+        isPlaying: () => isPlaying,
+        isSkipPending: () => skipPending,
+        getPlayer: () => ({ getPlayerState: () => playerStates.PAUSED }),
+        onPlaying: vi.fn(),
+        onPaused,
+        onEnded: vi.fn(),
+      });
+
+      // Blocked track emits PAUSED while 300ms skip timeout is pending
+      controller.handleStateChange(playerStates.PAUSED, playerStates);
+      vi.advanceTimersByTime(1000);
+      expect(onPaused).not.toHaveBeenCalled();
+      expect(isPlaying).toBe(true);
+
+      // Once skip finishes and next track is playing, external pauses work immediately
+      skipPending = false;
+      controller.handleStateChange(playerStates.PLAYING, playerStates);
+      controller.handleStateChange(playerStates.PAUSED, playerStates);
+      expect(onPaused).toHaveBeenCalledTimes(1);
+      expect(isPlaying).toBe(false);
+    });
+
+    it("advances on ENDED and cleans up pending timers on markPlaybackStopped and cancel", () => {
+      const onPaused = vi.fn();
+      const onEnded = vi.fn();
+
+      const controller = createPlaybackStateSyncController({
+        isPlaying: () => true,
+        getPlayer: () => ({ getPlayerState: () => playerStates.PAUSED }),
+        onPlaying: vi.fn(),
+        onPaused,
+        onEnded,
+        pauseConfirmDelayMs: 400,
+      });
+
+      controller.markPlaybackTransition();
+      controller.handleStateChange(playerStates.PAUSED, playerStates);
+      expect(vi.getTimerCount()).toBe(2);
+
+      controller.handleStateChange(playerStates.ENDED, playerStates);
+      expect(onEnded).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+
+      controller.markPlaybackTransition();
+      controller.handleStateChange(playerStates.PAUSED, playerStates);
+      controller.markPlaybackStopped();
+      vi.advanceTimersByTime(1000);
+      expect(onPaused).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+
+      controller.markPlaybackTransition();
+      controller.handleStateChange(playerStates.PAUSED, playerStates);
+      controller.cancel();
+      vi.advanceTimersByTime(1000);
+      expect(onPaused).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
     });
   });
 });

@@ -3,6 +3,7 @@
 import { useMusic } from "@/app/context/MusicContext";
 import { useState, useEffect, useRef, useCallback, useSyncExternalStore } from "react";
 import { Track } from "@/app/types";
+import { isEmbedBlockedError, resolveBlockedTrackAction } from "@/app/lib/playback";
 
 const likedSongsUpdatedEvent = "focusic:likedSongsUpdated";
 
@@ -88,7 +89,7 @@ function notifyLikedSongsUpdated() {
 }
 
 export default function PersistentMusicBar() {
-  const { currentTrack, tracks, isPlaying, setIsPlaying, playNext } = useMusic();
+  const { currentTrack, tracks, isPlaying, setCurrentTrack, setIsPlaying, playNext } = useMusic();
   const [progress, setProgress] = useState(0);
   const [elapsedTime, setElapsedTime] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
@@ -102,12 +103,15 @@ export default function PersistentMusicBar() {
   const [playbackNotice, setPlaybackNotice] = useState<{ videoId: string; message: string } | null>(null);
   const progressBarRef = useRef<HTMLDivElement>(null);
   const playerRef = useRef<YouTubePlayer | null>(null);
+  const setCurrentTrackRef = useRef(setCurrentTrack);
   const playNextRef = useRef(playNext);
   const isPlayingRef = useRef(isPlaying);
   const isNavigatingRef = useRef(false);
   const currentTrackRef = useRef(currentTrack);
   const tracksRef = useRef(tracks);
   const blockedVideoIdsRef = useRef(new Set<string>());
+  const skipTimeoutRef = useRef<number | null>(null);
+  const queuedSkipVideoIdRef = useRef<string | null>(null);
 
   const toggleFullscreen = async () => {
     try {
@@ -151,7 +155,11 @@ export default function PersistentMusicBar() {
     };
   }, []);
 
-  // Keep ref in sync with playNext
+  // Keep refs in sync with context callbacks
+  useEffect(() => {
+    setCurrentTrackRef.current = setCurrentTrack;
+  }, [setCurrentTrack]);
+
   useEffect(() => {
     playNextRef.current = playNext;
   }, [playNext]);
@@ -218,26 +226,78 @@ export default function PersistentMusicBar() {
     }
   };
 
+  const clearPendingSkipTimeout = useCallback(() => {
+    if (skipTimeoutRef.current !== null) {
+      window.clearTimeout(skipTimeoutRef.current);
+      skipTimeoutRef.current = null;
+    }
+  }, []);
+
+  const skipOrStopBlockedTrack = useCallback((blockedVideoId: string, delayMs: number = 0) => {
+    clearPendingSkipTimeout();
+
+    const resolution = resolveBlockedTrackAction(
+      tracksRef.current,
+      blockedVideoId,
+      blockedVideoIdsRef.current
+    );
+
+    setPlaybackNotice({
+      videoId: blockedVideoId,
+      message: resolution.notice,
+    });
+
+    if (resolution.action === "stop") {
+      queuedSkipVideoIdRef.current = null;
+      requestPlayback(false);
+      return;
+    }
+
+    if (delayMs > 0) {
+      skipTimeoutRef.current = window.setTimeout(() => {
+        skipTimeoutRef.current = null;
+        if (
+          isNavigatingRef.current ||
+          currentTrackRef.current?.videoId !== blockedVideoId
+        ) {
+          return;
+        }
+
+        const latestResolution = resolveBlockedTrackAction(
+          tracksRef.current,
+          blockedVideoId,
+          blockedVideoIdsRef.current
+        );
+
+        if (latestResolution.action === "skip") {
+          queuedSkipVideoIdRef.current = latestResolution.nextTrack.videoId;
+          setCurrentTrackRef.current(latestResolution.nextTrack);
+        } else {
+          queuedSkipVideoIdRef.current = null;
+          setPlaybackNotice({
+            videoId: blockedVideoId,
+            message: latestResolution.notice,
+          });
+          requestPlayback(false);
+        }
+      }, delayMs);
+      return;
+    }
+
+    queuedSkipVideoIdRef.current = resolution.nextTrack.videoId;
+    setCurrentTrackRef.current(resolution.nextTrack);
+  }, [clearPendingSkipTimeout, requestPlayback]);
+
   const handlePlayerError = useCallback((errorCode: number) => {
     if (isNavigatingRef.current) return;
 
+    clearPendingSkipTimeout();
+
     const failedTrack = currentTrackRef.current;
-    const isEmbedBlocked = errorCode === 101 || errorCode === 150;
 
-    if (isEmbedBlocked && failedTrack) {
+    if (isEmbedBlockedError(errorCode) && failedTrack) {
       blockedVideoIdsRef.current.add(failedTrack.videoId);
-      setPlaybackNotice({
-        videoId: failedTrack.videoId,
-        message: "This track cannot play here. Skipping to the next one.",
-      });
-
-      if (tracksRef.current.length > 1) {
-        window.setTimeout(() => {
-          playNextRef.current();
-        }, 300);
-      } else {
-        requestPlayback(false);
-      }
+      skipOrStopBlockedTrack(failedTrack.videoId, 300);
       return;
     }
 
@@ -247,7 +307,7 @@ export default function PersistentMusicBar() {
       message: "This track could not be played.",
     });
     requestPlayback(false);
-  }, [requestPlayback]);
+  }, [clearPendingSkipTimeout, requestPlayback, skipOrStopBlockedTrack]);
 
   // Initialize player on demand
   const initializePlayer = useCallback(() => {
@@ -452,18 +512,13 @@ export default function PersistentMusicBar() {
   }, [currentTrack?.videoId]);
   // Load video when track changes
   useEffect(() => {
+    clearPendingSkipTimeout();
+    queuedSkipVideoIdRef.current = null;
+
     if (!currentTrack?.videoId || !playerRef.current) return;
 
     if (blockedVideoIdsRef.current.has(currentTrack.videoId)) {
-      setPlaybackNotice({
-        videoId: currentTrack.videoId,
-        message: "This track cannot play here. Skipping to the next one.",
-      });
-      if (tracksRef.current.length > 1) {
-        playNextRef.current();
-      } else {
-        requestPlayback(false);
-      }
+      skipOrStopBlockedTrack(currentTrack.videoId);
       return;
     }
 
@@ -477,11 +532,19 @@ export default function PersistentMusicBar() {
     } catch (e) {
       console.warn("Load error:", e);
     }
-  }, [currentTrack?.videoId, requestPlayback]);
+  }, [clearPendingSkipTimeout, currentTrack?.videoId, skipOrStopBlockedTrack]);
 
   // Control playback
   useEffect(() => {
     if (!playerRef.current) return;
+
+    const activeVideoId = currentTrackRef.current?.videoId;
+    if (isPlaying && activeVideoId && blockedVideoIdsRef.current.has(activeVideoId)) {
+      if (isPlayingRef.current && queuedSkipVideoIdRef.current === null) {
+        skipOrStopBlockedTrack(activeVideoId);
+      }
+      return;
+    }
 
     try {
       if (isPlaying) {
@@ -492,7 +555,7 @@ export default function PersistentMusicBar() {
     } catch (e) {
       console.warn("Play/pause error:", e);
     }
-  }, [isPlaying]);
+  }, [isPlaying, skipOrStopBlockedTrack]);
 
   // Update progress and duration
   useEffect(() => {
@@ -521,6 +584,7 @@ export default function PersistentMusicBar() {
   // Cleanup on unmount
   useEffect(() => {
     return () => {
+      clearPendingSkipTimeout();
       if (playerRef.current) {
         try {
           playerRef.current.stopVideo?.();
@@ -530,7 +594,7 @@ export default function PersistentMusicBar() {
       }
       playerRef.current = null;
     };
-  }, []);
+  }, [clearPendingSkipTimeout]);
 
   const formatTime = (seconds: number) => {
     const mins = Math.floor(seconds / 60);

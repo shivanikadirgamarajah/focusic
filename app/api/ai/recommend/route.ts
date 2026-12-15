@@ -1,8 +1,17 @@
 import Groq from "groq-sdk";
 import { NextResponse } from "next/server";
+import { createTtlCache } from "../../../lib/ttlCache";
 
 const DEFAULT_RECOMMENDATIONS =
   "ambient focus music, lofi beats, study music, background music";
+
+const RECOMMEND_CACHE_TTL_MS = 10 * 60 * 1000;
+const RECOMMEND_CACHE_MAX_ENTRIES = 100;
+
+const recommendCache = createTtlCache<string>({
+  ttlMs: RECOMMEND_CACHE_TTL_MS,
+  maxEntries: RECOMMEND_CACHE_MAX_ENTRIES,
+});
 
 // Safely extract a limited number of text entries.
 function cleanHistory(value: unknown, limit: number): string[] {
@@ -80,6 +89,23 @@ export async function POST(req: Request) {
       });
     }
 
+    const userData = {
+      recentSearches: searches,
+      recentListening: listens,
+      likedSongs,
+      workType: workType || null,
+      focusLengthMinutes: focusLength || null,
+      breakLengthMinutes: breakLength || null,
+      activeFocusDays: activeDays,
+      trackedFocusMinutes: focusMinutes,
+    };
+
+    const cacheKey = JSON.stringify(userData);
+    const cachedRecommendations = recommendCache.get(cacheKey);
+    if (cachedRecommendations) {
+      return NextResponse.json({ recommendations: cachedRecommendations });
+    }
+
     const groq = new Groq({ apiKey });
 
     const prompt = `
@@ -90,16 +116,7 @@ Your goal is to recommend music that matches both the
 user's musical taste and their preferred focus environment.
 
 USER DATA:
-${JSON.stringify({
-  recentSearches: searches,
-  recentListening: listens,
-  likedSongs,
-  workType: workType || null,
-  focusLengthMinutes: focusLength || null,
-  breakLengthMinutes: breakLength || null,
-  activeFocusDays: activeDays,
-  trackedFocusMinutes: focusMinutes,
-}, null, 2)}
+${JSON.stringify(userData)}
 
 PERSONALIZATION RULES:
 
@@ -161,6 +178,7 @@ Do not add explanations or markdown.
 
     const completion = await groq.chat.completions.create({
       model: "openai/gpt-oss-20b",
+      reasoning_effort: "low",
       response_format: { type: "json_object" },
       messages: [
         {
@@ -200,6 +218,8 @@ Do not add explanations or markdown.
     if (!recommendations) {
       throw new Error("Empty AI recommendations");
     }
+
+    recommendCache.set(cacheKey, recommendations);
 
     return NextResponse.json({ recommendations });
   } catch (error) {

@@ -1,5 +1,64 @@
 import Groq from "groq-sdk";
 import { NextResponse } from "next/server";
+import { createTtlCache } from "../../../lib/ttlCache";
+
+type CachedClassification = {
+  videoId: string;
+  genre: string;
+  focusScore: number;
+  reason?: string;
+  bestFor: string;
+};
+
+const CLASSIFY_CACHE_TTL_MS = 15 * 60 * 1000;
+const CLASSIFY_CACHE_MAX_ENTRIES = 200;
+
+const classifyCache = createTtlCache<CachedClassification[]>({
+  ttlMs: CLASSIFY_CACHE_TTL_MS,
+  maxEntries: CLASSIFY_CACHE_MAX_ENTRIES,
+});
+
+type HydratedTrack = {
+  videoId: string;
+  title: string;
+  thumbnail?: string;
+  channel?: string;
+  genre: string;
+  focusScore: number;
+  reason?: string;
+  bestFor: string;
+};
+
+function hydrateTracks(
+  classifications: readonly CachedClassification[],
+  inputByVideoId: Map<string, Record<string, unknown>>
+): HydratedTrack[] {
+  const hydrated: HydratedTrack[] = [];
+
+  for (const item of classifications) {
+    const original = inputByVideoId.get(item.videoId);
+    const title = typeof original?.title === "string" ? original.title : "";
+    if (!title) continue;
+
+    const thumbnail =
+      typeof original?.thumbnail === "string" ? original.thumbnail : undefined;
+    const channel =
+      typeof original?.channel === "string" ? original.channel : undefined;
+
+    hydrated.push({
+      videoId: item.videoId,
+      title,
+      ...(thumbnail !== undefined ? { thumbnail } : {}),
+      ...(channel !== undefined ? { channel } : {}),
+      genre: item.genre,
+      focusScore: item.focusScore,
+      ...(item.reason ? { reason: item.reason } : {}),
+      bestFor: item.bestFor,
+    });
+  }
+
+  return hydrated;
+}
 
 export async function POST(req: Request) {
   try {
@@ -35,39 +94,67 @@ export async function POST(req: Request) {
       );
     }
 
+    const inputByVideoId = new Map<string, Record<string, unknown>>();
+    const compactTracks: Array<{ videoId: string; title: string; channel?: string }> = [];
+    for (const item of tracks) {
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const candidate = item as Record<string, unknown>;
+        if (typeof candidate.videoId === "string" && candidate.videoId.trim()) {
+          const videoId = candidate.videoId.trim();
+          inputByVideoId.set(videoId, candidate);
+          if (typeof candidate.title === "string" && candidate.title.trim()) {
+            compactTracks.push({
+              videoId,
+              title: candidate.title.trim(),
+              ...(typeof candidate.channel === "string" && candidate.channel.trim()
+                ? { channel: candidate.channel.trim() }
+                : {}),
+            });
+          }
+        }
+      }
+    }
+
+    const normalizedMood =
+      typeof mood === "string" && mood.trim()
+        ? mood.trim().slice(0, 120)
+        : "focus";
+    const cacheKey =
+      compactTracks.length > 0
+        ? `${normalizedMood.toLowerCase()}::${compactTracks
+            .map((track) => `${track.videoId}:${track.title}`)
+            .sort()
+            .join("|")}`
+        : null;
+
+    if (cacheKey) {
+      const cachedClassifications = classifyCache.get(cacheKey);
+      if (cachedClassifications) {
+        const hydrated = hydrateTracks(cachedClassifications, inputByVideoId);
+        if (hydrated.length > 0) {
+          return NextResponse.json({
+            result: JSON.stringify(hydrated),
+          });
+        }
+      }
+    }
+
     const groq = new Groq({ apiKey });
 
-    const prompt = `
-You are an AI music recommender for a focus timer app.
+    const prompt = `Classify these tracks for a focus timer app.
+Mood/task: ${normalizedMood}
+Tracks: ${JSON.stringify(compactTracks.length > 0 ? compactTracks : tracks)}
 
-User mood/task: ${mood}
-
-Classify these tracks:
-${JSON.stringify(tracks, null, 2)}
-
-Return a JSON object with a "tracks" array. Do not include markdown or extra text.
-PRESERVE each track's videoId, title, thumbnail, and channel exactly.
-Keep each reason concise (one short sentence) so the response is not unnecessarily long.
+Return ONLY valid JSON with a "tracks" array (no markdown or extra text).
+Include each valid track's exact videoId. Do not repeat title, thumbnail, or channel.
+Keep each reason concise (under 10 words).
 
 Format:
-{
-  "tracks": [
-    {
-      "videoId": "string",
-      "title": "string",
-      "thumbnail": "string",
-      "channel": "string",
-      "genre": "ambient | lofi | piano | synthwave | nature | drone | jazz | other",
-      "focusScore": 8,
-      "reason": "Good for focus because...",
-      "bestFor": "coding | studying | reading | deep work | break"
-    }
-  ]
-}
-`;
+{"tracks":[{"videoId":"string","genre":"ambient|lofi|piano|synthwave|nature|drone|jazz|other","focusScore":8,"reason":"short reason","bestFor":"coding|studying|reading|deep work|break"}]}`;
 
     const completion = await groq.chat.completions.create({
       model: "openai/gpt-oss-20b",
+      reasoning_effort: "low",
       response_format: { type: "json_object" },
       messages: [
         {
@@ -111,16 +198,6 @@ Format:
         (parsed as { tracks: unknown[] }).tracks.length === 0
       ) {
         throw new Error('AI JSON did not contain a non-empty "tracks" array');
-      }
-
-      const inputByVideoId = new Map<string, Record<string, unknown>>();
-      for (const item of tracks) {
-        if (item && typeof item === "object" && !Array.isArray(item)) {
-          const candidate = item as Record<string, unknown>;
-          if (typeof candidate.videoId === "string" && candidate.videoId.trim()) {
-            inputByVideoId.set(candidate.videoId, candidate);
-          }
-        }
       }
 
       const validatedTracks = (parsed as { tracks: unknown[] }).tracks
@@ -168,23 +245,29 @@ Format:
                 ? item.channel
                 : undefined;
 
+          const genre =
+            typeof item.genre === "string" && item.genre.trim()
+              ? item.genre.trim()
+              : "ambient";
+          const focusScore = Math.max(0, Math.min(10, rawScore));
+          const reason =
+            typeof item.reason === "string" && item.reason.trim()
+              ? item.reason.trim()
+              : undefined;
+          const bestFor =
+            typeof item.bestFor === "string" && item.bestFor.trim()
+              ? item.bestFor.trim()
+              : "focus";
+
           const normalized: Record<string, unknown> = {
             videoId,
             title,
             ...(thumbnail !== undefined ? { thumbnail } : {}),
             ...(channel !== undefined ? { channel } : {}),
-            genre:
-              typeof item.genre === "string" && item.genre.trim()
-                ? item.genre.trim()
-                : "ambient",
-            focusScore: Math.max(0, Math.min(10, rawScore)),
-            ...(typeof item.reason === "string" && item.reason.trim()
-              ? { reason: item.reason.trim() }
-              : {}),
-            bestFor:
-              typeof item.bestFor === "string" && item.bestFor.trim()
-                ? item.bestFor.trim()
-                : "focus",
+            genre,
+            focusScore,
+            ...(reason ? { reason } : {}),
+            bestFor,
           };
 
           return normalized;
@@ -193,6 +276,19 @@ Format:
 
       if (validatedTracks.length === 0) {
         throw new Error('AI JSON did not contain any valid classified tracks');
+      }
+
+      if (cacheKey) {
+        const classificationsToCache: CachedClassification[] = validatedTracks.map(
+          (track) => ({
+            videoId: track.videoId as string,
+            genre: track.genre as string,
+            focusScore: track.focusScore as number,
+            ...(typeof track.reason === "string" ? { reason: track.reason } : {}),
+            bestFor: track.bestFor as string,
+          })
+        );
+        classifyCache.set(cacheKey, classificationsToCache);
       }
 
       return NextResponse.json({

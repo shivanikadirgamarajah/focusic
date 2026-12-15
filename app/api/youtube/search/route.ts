@@ -1,9 +1,32 @@
 import { NextResponse } from "next/server";
+import { createTtlCache } from "../../../lib/ttlCache";
 import {
   decodeHtmlEntities,
   extractYoutubeVideoId,
   formatYoutubeDuration,
 } from "../../../lib/youtube";
+
+type YoutubeSearchResultVideo = {
+  videoId: string;
+  title: string;
+  channel: string;
+  thumbnail?: string;
+  duration: string;
+};
+
+type CachedYoutubeSearchResponse = {
+  videos: YoutubeSearchResultVideo[];
+  nextPageToken: string | null;
+};
+
+const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+const SEARCH_CACHE_MAX_ENTRIES = 150;
+const CACHE_CONTROL_HEADER = "public, max-age=180, stale-while-revalidate=300";
+
+const youtubeSearchCache = createTtlCache<CachedYoutubeSearchResponse>({
+  ttlMs: SEARCH_CACHE_TTL_MS,
+  maxEntries: SEARCH_CACHE_MAX_ENTRIES,
+});
 
 type YoutubeSearchItem = {
   id: {
@@ -67,6 +90,17 @@ export async function GET(req: Request) {
     console.log("Searching YouTube for:", q);
 
     const directVideoId = !pageToken ? extractYoutubeVideoId(q) : null;
+    const cacheKey = directVideoId
+      ? `direct:${directVideoId}`
+      : `search:${q.trim().toLowerCase()}:${pageToken ?? ""}`;
+
+    const cached = youtubeSearchCache.get(cacheKey);
+    if (cached) {
+      return NextResponse.json(cached, {
+        headers: { "Cache-Control": CACHE_CONTROL_HEADER },
+      });
+    }
+
     if (directVideoId) {
       const directUrl = new URL("https://www.googleapis.com/youtube/v3/videos");
       directUrl.searchParams.set("part", "snippet,contentDetails");
@@ -118,9 +152,19 @@ export async function GET(req: Request) {
           ),
         }));
 
-      return NextResponse.json({
+      const directPayload: CachedYoutubeSearchResponse = {
         videos: directVideos,
         nextPageToken: null,
+      };
+      if (directVideos.length > 0) {
+        youtubeSearchCache.set(cacheKey, directPayload);
+      }
+
+      return NextResponse.json(directPayload, {
+        headers:
+          directVideos.length > 0
+            ? { "Cache-Control": CACHE_CONTROL_HEADER }
+            : undefined,
       });
     }
 
@@ -188,28 +232,37 @@ export async function GET(req: Request) {
       });
     }
 
-    // Extract video IDs for the second API call to get durations
-    const videoIds = validItems.map((item) => item.id.videoId).join(",");
+    const allLiveBroadcasts = validItems.every(
+      (item) => item.snippet.liveBroadcastContent?.toLowerCase() === "live"
+    );
 
-    // Fetch video durations
-    const videosUrl = new URL("https://www.googleapis.com/youtube/v3/videos");
-    videosUrl.searchParams.set("part", "contentDetails");
-    videosUrl.searchParams.set("id", videoIds);
-    videosUrl.searchParams.set("key", process.env.YOUTUBE_API_KEY);
-
-    const videosResponse = await fetch(videosUrl);
-    const videosData: YoutubeVideosApiResponse = videosResponse.ok
-      ? ((await videosResponse.json()) as YoutubeVideosApiResponse)
-      : { items: [] };
-
-    // Map raw ISO 8601 duration by videoId for quick lookup
     const rawDurationMap = new Map<string, string>();
-    if (videosData.items) {
-      videosData.items.forEach((item) => {
-        if (item.contentDetails?.duration) {
-          rawDurationMap.set(item.id, item.contentDetails.duration);
-        }
-      });
+    let durationsResolved = true;
+
+    if (!allLiveBroadcasts) {
+      // Extract video IDs for the second API call to get durations
+      const videoIds = validItems.map((item) => item.id.videoId).join(",");
+
+      // Fetch video durations
+      const videosUrl = new URL("https://www.googleapis.com/youtube/v3/videos");
+      videosUrl.searchParams.set("part", "contentDetails");
+      videosUrl.searchParams.set("id", videoIds);
+      videosUrl.searchParams.set("key", process.env.YOUTUBE_API_KEY);
+
+      const videosResponse = await fetch(videosUrl);
+      durationsResolved = videosResponse.ok;
+      const videosData: YoutubeVideosApiResponse = videosResponse.ok
+        ? ((await videosResponse.json()) as YoutubeVideosApiResponse)
+        : { items: [] };
+
+      // Map raw ISO 8601 duration by videoId for quick lookup
+      if (videosData.items) {
+        videosData.items.forEach((item) => {
+          if (item.contentDetails?.duration) {
+            rawDurationMap.set(item.id, item.contentDetails.duration);
+          }
+        });
+      }
     }
 
     const videos = validItems.map((item) => ({
@@ -223,9 +276,19 @@ export async function GET(req: Request) {
       ),
     }));
 
-    return NextResponse.json({
+    const payload: CachedYoutubeSearchResponse = {
       videos,
-      nextPageToken: data.nextPageToken || null
+      nextPageToken: data.nextPageToken || null,
+    };
+
+    if (durationsResolved) {
+      youtubeSearchCache.set(cacheKey, payload);
+    }
+
+    return NextResponse.json(payload, {
+      headers: durationsResolved
+        ? { "Cache-Control": CACHE_CONTROL_HEADER }
+        : undefined,
     });
   } catch (error) {
     console.error("YouTube search error:", error);

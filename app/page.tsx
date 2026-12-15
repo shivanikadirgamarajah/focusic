@@ -5,11 +5,13 @@ import MusicSearch from "@/app/components/MusicSearch";
 import TrackPlayer from "@/app/components/TrackPlayer";
 import TrackList from "@/app/components/TrackList";
 import { useMusic } from "@/app/context/MusicContext";
-import { createFallbackTracks, Track } from "@/app/types";
+import { createFallbackTracks, type FallbackVideo, type Track } from "@/app/types";
 import { pickRandomNextTrack } from "@/app/lib/shuffle";
 import { readLikedSongs } from "@/app/lib/likedSongs";
 import { readFocusActivity } from "@/app/utils/focusActivity";
 import {
+  applyClassifiedTracks,
+  classifyTracks,
   createTrackFeedRequestController,
   fetchYoutubeSearchPage,
   isAbortError,
@@ -110,6 +112,39 @@ export default function Home() {
   const getTimestamp = () => {
     return Date.now();
   };
+
+  function enrichTracksInBackground(
+    videos: readonly FallbackVideo[],
+    mood: string,
+    options?: { workType?: string; timestamp?: number }
+  ) {
+    if (videos.length === 0) return;
+
+    const enrichRequest = getRequestController().startEnrichment();
+    const batchVideoIds = new Set(videos.map((video) => video.videoId));
+
+    void (async () => {
+      try {
+        const classifiedTracks = await classifyTracks(videos, mood, {
+          workType: options?.workType,
+          timestamp: options?.timestamp,
+          signal: enrichRequest.signal,
+        });
+        if (!enrichRequest.isCurrent()) return;
+
+        setTracks((previousTracks) =>
+          applyClassifiedTracks(previousTracks, classifiedTracks, batchVideoIds)
+        );
+      } catch (classifyError) {
+        if (!enrichRequest.isCurrent() || isAbortError(classifyError)) {
+          return;
+        }
+        console.warn("Classify API error, keeping fallback tracks:", classifyError);
+      } finally {
+        enrichRequest.finish();
+      }
+    })();
+  }
 
   // Load user preferences on mount
   useEffect(() => {
@@ -268,64 +303,11 @@ export default function Home() {
 
       if (videos.length === 0) return;
 
-      let recommendedTracks: Track[] | null = null;
-      try {
-        const classifyRes = await fetch("/api/ai/classify", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            tracks: videos,
-            mood: `${workType} focus music`,
-            workType,
-          }),
-          signal: request.signal,
-        });
-        if (!request.isCurrent()) return;
-        if (!classifyRes.ok) {
-          throw new Error(`Classify API failed (HTTP ${classifyRes.status})`);
-        }
-
-        const classifyData = await classifyRes.json();
-        if (!request.isCurrent()) return;
-        if (!classifyData.result) {
-          throw new Error("Classify API returned no result");
-        }
-
-        const classified = JSON.parse(classifyData.result) as Track[];
-        if (!Array.isArray(classified) || classified.length === 0) {
-          throw new Error("Classify API returned no tracks");
-        }
-        const timestamp = getTimestamp();
-
-        const durationMap: Record<string, string> = {};
-        videos.forEach((video) => {
-          if (video.duration) {
-            durationMap[video.videoId] = video.duration;
-          }
-        });
-
-        recommendedTracks = classified
-          .map((track) => ({
-            ...track,
-            timestamp,
-            duration: durationMap[track.videoId] || track.duration,
-          }))
-          .sort((a, b) => (b.focusScore || 0) - (a.focusScore || 0));
-      } catch (classifyError) {
-        if (!request.isCurrent() || isAbortError(classifyError)) {
-          return;
-        }
-        console.warn("Classify API error, using fallback:", classifyError);
-      }
-
-      if (!request.isCurrent()) return;
-
-      const tracksToDisplay =
-        recommendedTracks ??
-        createFallbackTracks(videos, {
-          reason: "From default recommendations",
-          timestamp: getTimestamp(),
-        });
+      const timestamp = getTimestamp();
+      const tracksToDisplay = createFallbackTracks(videos, {
+        reason: "From default recommendations",
+        timestamp,
+      });
       const latestTracks = tracksRef.current;
       const latestCurrentTrack = currentTrackRef.current;
       const isSame =
@@ -340,6 +322,11 @@ export default function Home() {
       ) {
         setCurrentTrack(tracksToDisplay[0]);
       }
+
+      enrichTracksInBackground(videos, `${workType} focus music`, {
+        workType,
+        timestamp,
+      });
     } catch (error) {
       if (!request.isCurrent() || isAbortError(error)) {
         return;
@@ -370,81 +357,25 @@ export default function Home() {
         return;
       }
 
-      // Try to classify with AI
-      try {
-        const aiRes = await fetch("/api/ai/classify", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ mood: query, tracks: videos }),
-          signal: request.signal,
-        });
-        if (!request.isCurrent()) return;
-
-        if (!aiRes.ok) {
-          throw new Error(`Classify API returned ${aiRes.status}`);
-        }
-
-        const aiData = await aiRes.json();
-        if (!request.isCurrent()) return;
-
-        if (aiData.result) {
-          const classifiedTracks = JSON.parse(aiData.result) as Track[];
-          const timestamp = getTimestamp();
-
-          const durationMap: Record<string, string> = {};
-          videos.forEach((video) => {
-            if (video.duration) {
-              durationMap[video.videoId] = video.duration;
-            }
-          });
-
-          const sorted = classifiedTracks
-            .map((track) => ({
-              ...track,
-              timestamp,
-              duration: durationMap[track.videoId] || track.duration,
-            }))
-            .sort((a, b) => (b.focusScore || 0) - (a.focusScore || 0));
-          if (sorted.length > 0) {
-            setTracks(sorted);
-            const latestCurrentTrack = currentTrackRef.current;
-            if (!latestCurrentTrack || latestCurrentTrack.videoId !== sorted[0].videoId) {
-              setCurrentTrack(sorted[0]);
-              if (autoPlay) {
-                setIsPlaying(true);
-              }
-            }
-            return;
-          }
-        }
-        throw new Error("Classify API returned no tracks");
-      } catch (classifyError) {
-        if (!request.isCurrent() || isAbortError(classifyError)) {
-          return;
-        }
-        console.warn("Classify API error, using fallback:", classifyError);
-      }
-
-      if (!request.isCurrent()) return;
-
-      // Fallback: Use raw videos with default focus scores
       const timestamp = getTimestamp();
-      const fallbackTracks = createFallbackTracks(videos, {
+      const initialTracks = createFallbackTracks(videos, {
         reason: "From search results",
         timestamp,
       });
 
-      setTracks(fallbackTracks);
-      if (fallbackTracks.length > 0) {
+      setTracks(initialTracks);
+      if (initialTracks.length > 0) {
         // Only set currentTrack if not already set to first result
         const latestCurrentTrack = currentTrackRef.current;
-        if (!latestCurrentTrack || latestCurrentTrack.videoId !== fallbackTracks[0]?.videoId) {
-          setCurrentTrack(fallbackTracks[0]);
+        if (!latestCurrentTrack || latestCurrentTrack.videoId !== initialTracks[0]?.videoId) {
+          setCurrentTrack(initialTracks[0]);
           if (autoPlay) {
             setIsPlaying(true);
           }
         }
       }
+
+      enrichTracksInBackground(videos, query, { timestamp });
     } catch (error) {
       if (!request.isCurrent() || isAbortError(error)) {
         return;
@@ -494,56 +425,13 @@ export default function Home() {
       }
 
       const timestamp = getTimestamp();
-      const durationMap: Record<string, string> = {};
-      videos.forEach((video) => {
-        if (video.duration) {
-          durationMap[video.videoId] = video.duration;
-        }
-      });
-
-      let moreTracks: Track[] = createFallbackTracks(videos, {
+      const moreTracks = createFallbackTracks(videos, {
         reason: "From additional search results",
         timestamp,
       });
 
-      try {
-        const aiRes = await fetch("/api/ai/classify", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ mood: queryToFetch, tracks: videos }),
-          signal: request.signal,
-        });
-        if (!request.isCurrent()) return;
-
-        if (!aiRes.ok) {
-          throw new Error(`Classify API returned ${aiRes.status}`);
-        }
-
-        const aiData = await aiRes.json();
-        if (!request.isCurrent()) return;
-
-        if (aiData.result) {
-          const classifiedTracks = JSON.parse(aiData.result) as Track[];
-          if (Array.isArray(classifiedTracks) && classifiedTracks.length > 0) {
-            moreTracks = classifiedTracks
-              .map((track) => ({
-                ...track,
-                timestamp,
-                duration: durationMap[track.videoId] || track.duration,
-              }))
-              .sort((a, b) => (b.focusScore || 0) - (a.focusScore || 0));
-          }
-        }
-      } catch (classifyError) {
-        if (!request.isCurrent() || isAbortError(classifyError)) {
-          return;
-        }
-        console.warn("Classify API error, using fallback:", classifyError);
-      }
-
-      if (!request.isCurrent()) return;
-
       setTracks((previousTracks) => mergeUniqueTracks(previousTracks, moreTracks));
+      enrichTracksInBackground(videos, queryToFetch, { timestamp });
     } catch (error) {
       if (!request.isCurrent() || isAbortError(error)) {
         return;
@@ -598,7 +486,15 @@ export default function Home() {
     setIsSearching(false);
   }
 
-  function handleSearch(classifiedTracks: Track[], metadata?: { query: string; nextPageToken: string | null }) {
+  function handleSearch(
+    initialTracks: Track[],
+    metadata?: {
+      query: string;
+      nextPageToken: string | null;
+      mood?: string;
+      videos?: FallbackVideo[];
+    }
+  ) {
     getRequestController().resetFeed();
     setIsLoadingRecommendations(false);
     setIsLoadingMore(false);
@@ -606,13 +502,18 @@ export default function Home() {
     setHasPerformedSearch(true);
     setLastSearchQuery(metadata?.query || null);
     setNextPageToken(metadata?.nextPageToken || null);
-    setTracks(classifiedTracks);
-    if (classifiedTracks.length > 0) {
+    setTracks(initialTracks);
+    if (initialTracks.length > 0) {
       // Only set currentTrack if not already set to first result
       const latestCurrentTrack = currentTrackRef.current;
-      if (!latestCurrentTrack || latestCurrentTrack.videoId !== classifiedTracks[0]?.videoId) {
-        setCurrentTrack(classifiedTracks[0]);
+      if (!latestCurrentTrack || latestCurrentTrack.videoId !== initialTracks[0]?.videoId) {
+        setCurrentTrack(initialTracks[0]);
       }
+    }
+    if (metadata?.videos && metadata.videos.length > 0 && metadata.mood) {
+      enrichTracksInBackground(metadata.videos, metadata.mood, {
+        timestamp: initialTracks[0]?.timestamp ?? getTimestamp(),
+      });
     }
   }
 
@@ -637,7 +538,6 @@ export default function Home() {
           onSearch={handleSearch}
           onSearchStart={handleSearchStart}
           onSearchEnd={handleSearchEnd}
-          loading={isLoadingRecommendations}
         />
 
         {hasPerformedSearch && (

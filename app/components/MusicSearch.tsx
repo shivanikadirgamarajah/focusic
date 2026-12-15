@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import TypedText from "./TypedText";
-import { createFallbackTracks, Track } from "@/app/types";
+import { createFallbackTracks, type FallbackVideo, type Track } from "@/app/types";
 import {
   createTrackFeedRequestController,
   isAbortError,
@@ -17,7 +17,15 @@ const SEARCH_PLACEHOLDER_STRINGS = [
 ];
 
 interface MusicSearchProps {
-  onSearch: (tracks: Track[], metadata?: { query: string; nextPageToken: string | null }) => void;
+  onSearch: (
+    tracks: Track[],
+    metadata?: {
+      query: string;
+      nextPageToken: string | null;
+      mood?: string;
+      videos?: FallbackVideo[];
+    }
+  ) => void;
   onSearchStart?: () => void;
   onSearchEnd?: () => void;
   loading?: boolean;
@@ -88,66 +96,19 @@ export default function MusicSearch({
         throw new Error("No tracks found");
       }
 
-      let tracksToDisplay: Track[];
-      if (directVideoId) {
-        tracksToDisplay = createFallbackTracks(videos, {
-          reason: "Direct YouTube link",
-          timestamp: Date.now(),
-        });
-      } else {
-        try {
-          const aiRes = await fetch("/api/ai/classify", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ mood: queryMood, tracks: videos }),
-            signal: request.signal,
-          });
-          if (!request.isCurrent()) return;
-          if (!aiRes.ok) {
-            throw new Error(`Classify API returned ${aiRes.status}`);
-          }
-
-          const aiData = await aiRes.json();
-          if (!request.isCurrent()) return;
-
-          if (!aiData.result) {
-            throw new Error("Classify API returned no result");
-          }
-
-          const classifiedTracks = JSON.parse(aiData.result) as Track[];
-          if (!Array.isArray(classifiedTracks) || classifiedTracks.length === 0) {
-            throw new Error("Classify API returned no tracks");
-          }
-
-          const durationMap: Record<string, string> = {};
-          videos.forEach((video: Track) => {
-            if (video.duration) {
-              durationMap[video.videoId] = video.duration;
-            }
-          });
-          tracksToDisplay = classifiedTracks
-            .map((track) => ({
-              ...track,
-              duration: durationMap[track.videoId] || track.duration,
-            }))
-            .sort((a, b) => (b.focusScore || 0) - (a.focusScore || 0));
-        } catch (classifyError) {
-          if (!request.isCurrent() || isAbortError(classifyError)) {
-            return;
-          }
-          console.warn("Classify API error, using fallback:", classifyError);
-          tracksToDisplay = createFallbackTracks(videos, {
-            reason: "From search results",
-            timestamp: Date.now(),
-          });
-        }
-      }
+      const timestamp = Date.now();
+      const tracksToDisplay = createFallbackTracks(videos, {
+        reason: directVideoId ? "Direct YouTube link" : "From search results",
+        timestamp,
+      });
 
       if (!request.isCurrent()) return;
 
       onSearch(tracksToDisplay, {
         query: searchQuery,
         nextPageToken: nextPageToken || null,
+        mood: queryMood,
+        videos: directVideoId ? undefined : videos,
       });
     } catch (error) {
       if (!request.isCurrent() || isAbortError(error)) {

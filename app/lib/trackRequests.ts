@@ -1,4 +1,8 @@
-import type { FallbackVideo, Track } from "@/app/types";
+import {
+  filterVisibleFocusTracks,
+  type FallbackVideo,
+  type Track,
+} from "../types";
 
 export interface StartLoadMoreOptions {
   manual?: boolean;
@@ -25,6 +29,7 @@ export interface TrackRequestHandle {
 export interface TrackFeedRequestController {
   startPrimary: () => TrackRequestHandle;
   startLoadMore: (options?: StartLoadMoreOptions) => TrackRequestHandle | null;
+  startEnrichment: () => TrackRequestHandle;
   resetFeed: () => void;
   cancelAll: () => void;
   isPrimaryInFlight: () => boolean;
@@ -71,6 +76,129 @@ export function mergeUniqueTracks<T extends Pick<Track, "videoId">>(
   });
 
   return [...existingTracks, ...uniqueTracks];
+}
+
+export function applyClassifiedTracks(
+  existingTracks: readonly Track[],
+  classifiedTracks: readonly Track[],
+  batchVideoIds: ReadonlySet<string>
+): Track[] {
+  if (
+    existingTracks.length === 0 ||
+    classifiedTracks.length === 0 ||
+    batchVideoIds.size === 0
+  ) {
+    return [...existingTracks];
+  }
+
+  const firstBatchIndex = existingTracks.findIndex((track) =>
+    batchVideoIds.has(track.videoId)
+  );
+  if (firstBatchIndex === -1) {
+    return [...existingTracks];
+  }
+
+  const existingById = new Map<string, Track>();
+  for (const track of existingTracks) {
+    existingById.set(track.videoId, track);
+  }
+
+  const seenClassifiedIds = new Set<string>();
+  const normalizedBatch: Track[] = [];
+  for (const track of classifiedTracks) {
+    if (!batchVideoIds.has(track.videoId) || seenClassifiedIds.has(track.videoId)) {
+      continue;
+    }
+    const existing = existingById.get(track.videoId);
+    if (!existing) {
+      continue;
+    }
+    seenClassifiedIds.add(track.videoId);
+    normalizedBatch.push({
+      ...track,
+      duration: track.duration || existing.duration,
+      timestamp: track.timestamp ?? existing.timestamp,
+    });
+  }
+
+  if (filterVisibleFocusTracks(normalizedBatch).length === 0) {
+    return [...existingTracks];
+  }
+
+  normalizedBatch.sort((a, b) => (b.focusScore || 0) - (a.focusScore || 0));
+
+  const before: Track[] = [];
+  const after: Track[] = [];
+  for (let i = 0; i < existingTracks.length; i++) {
+    const track = existingTracks[i];
+    if (batchVideoIds.has(track.videoId)) {
+      continue;
+    }
+    if (i < firstBatchIndex) {
+      before.push(track);
+    } else {
+      after.push(track);
+    }
+  }
+
+  return [...before, ...normalizedBatch, ...after];
+}
+
+export async function classifyTracks(
+  videos: readonly FallbackVideo[],
+  mood: string,
+  options?: {
+    workType?: string;
+    timestamp?: number;
+    signal?: AbortSignal;
+    fetchImpl?: typeof fetch;
+  }
+): Promise<Track[]> {
+  const fetchFn = options?.fetchImpl ?? fetch;
+  const payload: Record<string, unknown> = {
+    mood,
+    tracks: videos,
+  };
+  if (options?.workType) {
+    payload.workType = options.workType;
+  }
+
+  const aiRes = await fetchFn("/api/ai/classify", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal: options?.signal,
+  });
+
+  if (!aiRes.ok) {
+    throw new Error(`Classify API returned ${aiRes.status}`);
+  }
+
+  const aiData = (await aiRes.json()) as { result?: unknown };
+  if (typeof aiData.result !== "string" || !aiData.result) {
+    throw new Error("Classify API returned no result");
+  }
+
+  const classifiedTracks = JSON.parse(aiData.result) as Track[];
+  if (!Array.isArray(classifiedTracks) || classifiedTracks.length === 0) {
+    throw new Error("Classify API returned no tracks");
+  }
+
+  const durationMap: Record<string, string> = {};
+  videos.forEach((video) => {
+    if (video.duration) {
+      durationMap[video.videoId] = video.duration;
+    }
+  });
+
+  const timestamp = options?.timestamp;
+  return classifiedTracks
+    .map((track) => ({
+      ...track,
+      ...(timestamp !== undefined ? { timestamp } : {}),
+      duration: durationMap[track.videoId] || track.duration,
+    }))
+    .sort((a, b) => (b.focusScore || 0) - (a.focusScore || 0));
 }
 
 export function resolveNextPageToken(
@@ -150,6 +278,7 @@ export function createTrackFeedRequestController(): TrackFeedRequestController {
   let nextRequestId = 0;
   let activePrimary: ActiveRequestEntry | null = null;
   let activeLoadMore: ActiveRequestEntry | null = null;
+  const activeEnrichments = new Set<ActiveRequestEntry>();
   let autoLoadMorePaused = false;
 
   const abortEntry = (entry: ActiveRequestEntry | null) => {
@@ -163,12 +292,15 @@ export function createTrackFeedRequestController(): TrackFeedRequestController {
 
     const previousPrimary = activePrimary;
     const previousLoadMore = activeLoadMore;
+    const previousEnrichments = Array.from(activeEnrichments);
     activePrimary = null;
     activeLoadMore = null;
+    activeEnrichments.clear();
     autoLoadMorePaused = false;
 
     abortEntry(previousPrimary);
     abortEntry(previousLoadMore);
+    previousEnrichments.forEach(abortEntry);
   };
 
   const startPrimary = (): TrackRequestHandle => {
@@ -259,9 +391,45 @@ export function createTrackFeedRequestController(): TrackFeedRequestController {
     };
   };
 
+  const startEnrichment = (): TrackRequestHandle => {
+    const id = ++nextRequestId;
+    const generation = feedGeneration;
+    const abortController = new AbortController();
+    const entry: ActiveRequestEntry = { id, generation, abortController };
+    activeEnrichments.add(entry);
+
+    const isCurrent = () =>
+      !abortController.signal.aborted &&
+      activeEnrichments.has(entry) &&
+      feedGeneration === generation;
+
+    const cancel = () => {
+      activeEnrichments.delete(entry);
+      abortEntry(entry);
+    };
+
+    const finish = () => {
+      if (!activeEnrichments.has(entry)) {
+        return false;
+      }
+      activeEnrichments.delete(entry);
+      return !abortController.signal.aborted && feedGeneration === generation;
+    };
+
+    return {
+      id,
+      generation,
+      signal: abortController.signal,
+      isCurrent,
+      cancel,
+      finish,
+    };
+  };
+
   return {
     startPrimary,
     startLoadMore,
+    startEnrichment,
     resetFeed,
     cancelAll: resetFeed,
     isPrimaryInFlight: () => activePrimary !== null,

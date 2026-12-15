@@ -9,6 +9,8 @@ import LoadingSpinner from "@/app/components/LoadingSpinner";
 import { useMusic } from "@/app/context/MusicContext";
 import { createFallbackTracks, FallbackVideo, Track } from "@/app/types";
 import {
+  applyClassifiedTracks,
+  classifyTracks,
   createTrackFeedRequestController,
   fetchYoutubeSearchPage,
   isAbortError,
@@ -64,71 +66,36 @@ export default function ThemePage() {
     return Date.now();
   };
 
-  async function classifyOrFallback(
-    videos: YoutubeVideo[],
+  function enrichTracksInBackground(
+    videos: readonly YoutubeVideo[],
     mood: string,
-    fallbackReason: string,
-    signal?: AbortSignal
+    timestamp: number
   ) {
-    try {
-      const classifyRes = await fetch("/api/ai/classify", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tracks: videos, mood }),
-        signal,
-      });
+    if (videos.length === 0) return;
 
-      if (!classifyRes.ok) {
-        const errorText = await classifyRes.text().catch(() => "");
-        console.warn(`Classify API returned ${classifyRes.status}: ${errorText}`);
-        throw new Error("Classify API unavailable");
-      }
+    const enrichRequest = getRequestController().startEnrichment();
+    const batchVideoIds = new Set(videos.map((video) => video.videoId));
 
-      const classifyData = await classifyRes.json();
+    void (async () => {
+      try {
+        const classified = await classifyTracks(videos, mood, {
+          timestamp,
+          signal: enrichRequest.signal,
+        });
+        if (!enrichRequest.isCurrent()) return;
 
-      if (!classifyData.result) {
-        throw new Error("No classification result");
-      }
-
-      const classified = JSON.parse(classifyData.result) as Track[];
-      if (!Array.isArray(classified) || classified.length === 0) {
-        throw new Error("Classify API returned no tracks");
-      }
-      const timestamp = getTimestamp();
-      const durationMap: Record<string, string> = {};
-      videos.forEach((video) => {
-        if (video.duration) {
-          durationMap[video.videoId] = video.duration;
+        setTracks((previousTracks) =>
+          applyClassifiedTracks(previousTracks, classified, batchVideoIds)
+        );
+      } catch (classifyError) {
+        if (!enrichRequest.isCurrent() || isAbortError(classifyError)) {
+          return;
         }
-      });
-
-      const withTimestamp = classified.map((track) => ({
-        ...track,
-        timestamp,
-        duration: durationMap[track.videoId] || track.duration,
-      }));
-
-      return {
-        tracks: withTimestamp.sort((a, b) => (b.focusScore || 0) - (a.focusScore || 0)),
-        usedFallback: false,
-      };
-    } catch (classifyError) {
-      if (signal?.aborted || isAbortError(classifyError)) {
-        throw classifyError;
+        console.warn("Classify API error, keeping fallback tracks:", classifyError);
+      } finally {
+        enrichRequest.finish();
       }
-
-      console.warn("Classify API error, using fallback:", classifyError);
-      const timestamp = getTimestamp();
-      const fallbackTracks = createFallbackTracks(videos, {
-        reason: fallbackReason,
-        timestamp,
-      });
-
-      return {
-        tracks: fallbackTracks,
-        usedFallback: true,
-      };
-    }
+    })();
   }
 
   async function handleSearch(
@@ -162,13 +129,11 @@ export default function ThemePage() {
         return;
       }
 
-      const { tracks: themeTracks, usedFallback } = await classifyOrFallback(
-        videos,
-        mood,
-        "From theme search results",
-        request.signal
-      );
-      if (!request.isCurrent()) return;
+      const timestamp = getTimestamp();
+      const themeTracks = createFallbackTracks(videos, {
+        reason: "From theme search results",
+        timestamp,
+      });
 
       const latestTracks = tracksRef.current;
       const latestCurrentTrack = currentTrackRef.current;
@@ -188,10 +153,7 @@ export default function ThemePage() {
       }
 
       setLoadedThemeKey(requestedTheme);
-
-      if (usedFallback) {
-        setError("AI classification unavailable, showing search results");
-      }
+      enrichTracksInBackground(videos, mood, timestamp);
     } catch (error) {
       if (!request.isCurrent() || isAbortError(error)) {
         return;
@@ -257,19 +219,14 @@ export default function ThemePage() {
         return;
       }
 
-      const { tracks: moreTracks, usedFallback } = await classifyOrFallback(
-        videos,
-        activeThemeMood,
-        "From additional theme search results",
-        request.signal
-      );
-      if (!request.isCurrent()) return;
+      const timestamp = getTimestamp();
+      const moreTracks = createFallbackTracks(videos, {
+        reason: "From additional theme search results",
+        timestamp,
+      });
 
       setTracks((previousTracks) => mergeUniqueTracks(previousTracks, moreTracks));
-
-      if (usedFallback) {
-        setError("AI classification unavailable for the new songs, showing search results");
-      }
+      enrichTracksInBackground(videos, activeThemeMood, timestamp);
     } catch (error) {
       if (!request.isCurrent() || isAbortError(error)) {
         return;

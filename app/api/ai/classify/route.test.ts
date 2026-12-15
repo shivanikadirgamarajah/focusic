@@ -236,4 +236,90 @@ describe("POST /api/ai/classify", () => {
       },
     ]);
   });
+
+  it("uses low reasoning effort, omits thumbnail URLs from the prompt, and caches identical classification requests", async () => {
+    const createMock = vi.fn().mockResolvedValue({
+      choices: [
+        {
+          finish_reason: "stop",
+          message: {
+            content: JSON.stringify({
+              tracks: [
+                {
+                  videoId: "vid-fast",
+                  genre: "ambient",
+                  focusScore: 9,
+                  reason: "Calm steady ambient soundscape.",
+                  bestFor: "coding",
+                },
+              ],
+            }),
+          },
+        },
+      ],
+    });
+
+    vi.doMock("groq-sdk", () => ({
+      default: class MockGroq {
+        chat = { completions: { create: createMock } };
+      },
+    }));
+
+    const { POST } = await import("./route");
+    process.env.GROQ_API_KEY = "test-groq-key";
+
+    const payload = {
+      mood: "coding",
+      tracks: [
+        {
+          videoId: "vid-fast",
+          title: "Deep Coding Ambience",
+          thumbnail: "https://example.com/very-long-thumb.jpg",
+          channel: "Code Radio",
+        },
+      ],
+    };
+
+    const first = await POST(
+      new Request("http://localhost/api/ai/classify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      })
+    );
+    expect(first.status).toBe(200);
+    expect(createMock).toHaveBeenCalledTimes(1);
+
+    const groqArgs = createMock.mock.calls[0]?.[0] as {
+      reasoning_effort?: string;
+      messages?: Array<{ content?: string }>;
+    };
+    expect(groqArgs.reasoning_effort).toBe("low");
+    expect(groqArgs.messages?.[0]?.content).not.toContain("very-long-thumb.jpg");
+
+    // Second identical request should hit the in-memory cache without calling Groq again
+    const second = await POST(
+      new Request("http://localhost/api/ai/classify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      })
+    );
+    expect(second.status).toBe(200);
+    expect(createMock).toHaveBeenCalledTimes(1);
+
+    const secondBody = (await second.json()) as { result: string };
+    expect(JSON.parse(secondBody.result)).toEqual([
+      {
+        videoId: "vid-fast",
+        title: "Deep Coding Ambience",
+        thumbnail: "https://example.com/very-long-thumb.jpg",
+        channel: "Code Radio",
+        genre: "ambient",
+        focusScore: 9,
+        reason: "Calm steady ambient soundscape.",
+        bestFor: "coding",
+      },
+    ]);
+  });
 });

@@ -123,10 +123,27 @@ describe("POST /api/ai/recommend", () => {
     expect(ctorMock).toHaveBeenCalledTimes(1);
     expect(ctorMock).toHaveBeenCalledWith({ apiKey: "test-groq-key" });
     expect(createMock).toHaveBeenCalledTimes(1);
+    expect(createMock.mock.calls[0]?.[0]).toMatchObject({
+      reasoning_effort: "low",
+    });
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({
       recommendations:
         "ambient piano for coding, instrumental lofi study beats, minimal synth focus",
     });
+
+    // Repeat request with identical personalization data should hit cache
+    const cachedResponse = await POST(
+      new Request("http://localhost/api/ai/recommend", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          searchHistory: ["lofi coding beats"],
+          userPreferences: { workType: "Coding", focusLength: 50 },
+        }),
+      })
+    );
+    expect(cachedResponse.status).toBe(200);
+    expect(createMock).toHaveBeenCalledTimes(1);
   });
 });

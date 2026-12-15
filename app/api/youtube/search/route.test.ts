@@ -234,4 +234,53 @@ describe("GET /api/youtube/search", () => {
       ],
     });
   });
+
+  it("caches repeat search responses and skips the durations API call when all results are live", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: { videoId: "live-only-1" },
+              snippet: {
+                title: "24/7 Deep Focus Live",
+                channelTitle: "Focus Live",
+                liveBroadcastContent: "live",
+                thumbnails: { medium: { url: "https://example.com/live-only.jpg" } },
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    vi.stubGlobal("fetch", fetchMock);
+
+    const first = await GET(
+      new Request("http://localhost/api/youtube/search?q=live+focus+stream")
+    );
+    expect(first.status).toBe(200);
+    expect(first.headers.get("cache-control")).toContain("max-age=");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Repeat query with different casing should be served from cache with no upstream calls
+    const second = await GET(
+      new Request("http://localhost/api/youtube/search?q=Live+Focus+Stream")
+    );
+    expect(second.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await expect(second.json()).resolves.toEqual({
+      nextPageToken: null,
+      videos: [
+        {
+          videoId: "live-only-1",
+          title: "24/7 Deep Focus Live",
+          channel: "Focus Live",
+          thumbnail: "https://example.com/live-only.jpg",
+          duration: "LIVE",
+        },
+      ],
+    });
+  });
 });

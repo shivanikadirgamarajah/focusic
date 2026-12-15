@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Track } from "@/app/types";
 import {
+  applyClassifiedTracks,
+  classifyTracks,
   createTrackFeedRequestController,
   fetchYoutubeSearchPage,
   isAbortError,
@@ -458,6 +460,108 @@ describe("trackRequests helpers", () => {
       expect(controller.isAutoLoadMorePaused()).toBe(false);
       expect(primary.finish()).toBe(true);
       expect(controller.startLoadMore()).not.toBeNull();
+    });
+
+    it("tracks concurrent background enrichments without blocking loadMore and aborts them on resetFeed", () => {
+      const controller = createTrackFeedRequestController();
+
+      const enrich1 = controller.startEnrichment();
+      const enrich2 = controller.startEnrichment();
+      expect(enrich1.isCurrent()).toBe(true);
+      expect(enrich2.isCurrent()).toBe(true);
+
+      // Enrichments must not block loadMore pagination
+      const loadMore = controller.startLoadMore();
+      expect(loadMore).not.toBeNull();
+      expect(loadMore!.finish()).toBe(true);
+
+      // Completing one enrichment does not cancel sibling enrichments
+      expect(enrich1.finish()).toBe(true);
+      expect(enrich2.isCurrent()).toBe(true);
+
+      // Starting a new search or resetting the feed aborts remaining enrichments
+      controller.resetFeed();
+      expect(enrich2.signal.aborted).toBe(true);
+      expect(enrich2.isCurrent()).toBe(false);
+      expect(enrich2.finish()).toBe(false);
+    });
+  });
+
+  describe("applyClassifiedTracks", () => {
+    it("replaces and re-ranks only the classified batch while preserving later paginated tracks", () => {
+      const existing: Track[] = [
+        { ...makeTrack("p1-a"), duration: "10:00", timestamp: 100 },
+        { ...makeTrack("p1-b"), duration: "20:00", timestamp: 100 },
+        { ...makeTrack("p2-a"), duration: "30:00", timestamp: 200 },
+      ];
+      const classified: Track[] = [
+        { ...makeTrack("p1-b"), genre: "lofi", focusScore: 9.5, bestFor: "coding" },
+        { ...makeTrack("p1-a"), genre: "piano", focusScore: 7.5, bestFor: "studying" },
+      ];
+
+      const updated = applyClassifiedTracks(
+        existing,
+        classified,
+        new Set(["p1-a", "p1-b"])
+      );
+
+      expect(updated.map((t) => t.videoId)).toEqual(["p1-b", "p1-a", "p2-a"]);
+      expect(updated[0]).toMatchObject({
+        videoId: "p1-b",
+        genre: "lofi",
+        focusScore: 9.5,
+        duration: "20:00",
+        timestamp: 100,
+      });
+      expect(updated[2].videoId).toBe("p2-a");
+    });
+
+    it("keeps existing tracks unchanged if classification produces no visible focus tracks or batch is stale", () => {
+      const existing = [makeTrack("a"), makeTrack("b")];
+
+      const lowScored = applyClassifiedTracks(
+        existing,
+        [{ ...makeTrack("a"), focusScore: 4 }, { ...makeTrack("b"), focusScore: 5 }],
+        new Set(["a", "b"])
+      );
+      expect(lowScored).toEqual(existing);
+
+      const staleBatch = applyClassifiedTracks(
+        existing,
+        [{ ...makeTrack("old-1"), focusScore: 9 }],
+        new Set(["old-1"])
+      );
+      expect(staleBatch).toEqual(existing);
+    });
+  });
+
+  describe("classifyTracks", () => {
+    it("preserves video durations, attaches timestamp, and sorts descending by focusScore", async () => {
+      const fetchImpl = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            result: JSON.stringify([
+              { videoId: "v1", title: "One", genre: "ambient", focusScore: 7, bestFor: "reading" },
+              { videoId: "v2", title: "Two", genre: "lofi", focusScore: 9.5, bestFor: "coding" },
+            ]),
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      );
+
+      const result = await classifyTracks(
+        [
+          { videoId: "v1", title: "One", duration: "15:00" },
+          { videoId: "v2", title: "Two", duration: "45:00" },
+        ],
+        "coding",
+        { timestamp: 12345, fetchImpl }
+      );
+
+      expect(result.map((t) => t.videoId)).toEqual(["v2", "v1"]);
+      expect(result[0].duration).toBe("45:00");
+      expect(result[0].timestamp).toBe(12345);
+      expect(result[1].duration).toBe("15:00");
     });
   });
 

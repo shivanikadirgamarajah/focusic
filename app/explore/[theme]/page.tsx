@@ -7,7 +7,12 @@ import TrackPlayer from "@/app/components/TrackPlayer";
 import TrackList from "@/app/components/TrackList";
 import LoadingSpinner from "@/app/components/LoadingSpinner";
 import { useMusic } from "@/app/context/MusicContext";
-import { createFallbackTracks, FallbackVideo, Track } from "@/app/types";
+import {
+  createFallbackTracks,
+  filterVisibleFocusTracks,
+  FallbackVideo,
+  Track,
+} from "@/app/types";
 import {
   applyClassifiedTracks,
   classifyTracks,
@@ -19,6 +24,15 @@ import {
   type TrackFeedRequestController,
   type TrackRequestHandle,
 } from "@/app/lib/trackRequests";
+import {
+  MAX_LOAD_MORE_FETCHES_PER_ROW,
+  appendUniqueVisibleTracksToBuffer,
+  applyClassifiedTracksToBuffer,
+  getCurrentTrackGridColumnCount,
+  getTracksToLoadForNextRow,
+  splitInitialTracksForGrid,
+  takeNextRowFromBuffer,
+} from "@/app/lib/trackRows";
 import { decodeThemeParam, resolveExploreTheme } from "@/app/lib/exploreThemes";
 
 type YoutubeVideo = FallbackVideo;
@@ -35,16 +49,23 @@ export default function ThemePage() {
     theme: string | null;
     nextPageToken: string | null;
   }>({ theme: null, nextPageToken: null });
+  const [bufferedState, setBufferedState] = useState<{
+    theme: string | null;
+    tracks: Track[];
+  }>({ theme: null, tracks: [] });
   const [error, setError] = useState<string | null>(null);
   const [loadedThemeKey, setLoadedThemeKey] = useState<string | null>(null);
   const loadMoreSentinelRef = useRef<HTMLElement>(null);
   const loadMoreHandlerRef = useRef<(options?: StartLoadMoreOptions) => Promise<void>>(async () => {});
   const tracksRef = useRef(tracks);
+  const bufferedStateRef = useRef(bufferedState);
   const currentTrackRef = useRef(currentTrack);
   const requestControllerRef = useRef<TrackFeedRequestController | null>(null);
 
   const nextPageToken =
     pagination.theme === resolvedTheme.key ? pagination.nextPageToken : null;
+  const bufferedTracks =
+    bufferedState.theme === resolvedTheme.key ? bufferedState.tracks : [];
   const hasLoadedThemeTracks = loadedThemeKey === resolvedTheme.key;
 
   useEffect(() => {
@@ -54,6 +75,23 @@ export default function ThemePage() {
   useEffect(() => {
     currentTrackRef.current = currentTrack;
   }, [currentTrack]);
+
+  function updateBufferedTracks(
+    themeKey: string,
+    nextOrUpdater: Track[] | ((previous: Track[]) => Track[])
+  ) {
+    const previousTracks =
+      bufferedStateRef.current.theme === themeKey
+        ? bufferedStateRef.current.tracks
+        : [];
+    const nextTracks =
+      typeof nextOrUpdater === "function"
+        ? nextOrUpdater(previousTracks)
+        : nextOrUpdater;
+    const nextState = { theme: themeKey, tracks: nextTracks };
+    bufferedStateRef.current = nextState;
+    setBufferedState(nextState);
+  }
 
   function getRequestController(): TrackFeedRequestController {
     if (!requestControllerRef.current) {
@@ -67,6 +105,7 @@ export default function ThemePage() {
   };
 
   function enrichTracksInBackground(
+    themeKey: string,
     videos: readonly YoutubeVideo[],
     mood: string,
     timestamp: number
@@ -86,6 +125,9 @@ export default function ThemePage() {
 
         setTracks((previousTracks) =>
           applyClassifiedTracks(previousTracks, classified, batchVideoIds)
+        );
+        updateBufferedTracks(themeKey, (previousBuffer) =>
+          applyClassifiedTracksToBuffer(previousBuffer, classified, batchVideoIds)
         );
       } catch (classifyError) {
         if (!enrichRequest.isCurrent() || isAbortError(classifyError)) {
@@ -111,6 +153,7 @@ export default function ThemePage() {
     setLoadMoreError(null);
     setError(null);
     setPagination({ theme: requestedTheme, nextPageToken: null });
+    updateBufferedTracks(requestedTheme, []);
 
     try {
       const { videos, nextPageToken: newNextPageToken } = await fetchYoutubeSearchPage(
@@ -130,10 +173,17 @@ export default function ThemePage() {
       }
 
       const timestamp = getTimestamp();
-      const themeTracks = createFallbackTracks(videos, {
+      const fallbackThemeTracks = createFallbackTracks(videos, {
         reason: "From theme search results",
         timestamp,
       });
+      const { visibleTracks: themeTracks, bufferedTracks: nextBufferedTracks } =
+        splitInitialTracksForGrid(
+          fallbackThemeTracks,
+          getCurrentTrackGridColumnCount(),
+          Boolean(newNextPageToken)
+        );
+      updateBufferedTracks(requestedTheme, nextBufferedTracks);
 
       const latestTracks = tracksRef.current;
       const latestCurrentTrack = currentTrackRef.current;
@@ -153,7 +203,7 @@ export default function ThemePage() {
       }
 
       setLoadedThemeKey(requestedTheme);
-      enrichTracksInBackground(videos, mood, timestamp);
+      enrichTracksInBackground(requestedTheme, videos, mood, timestamp);
     } catch (error) {
       if (!request.isCurrent() || isAbortError(error)) {
         return;
@@ -189,47 +239,125 @@ export default function ThemePage() {
   }, [resolvedTheme.key, resolvedTheme.query, resolvedTheme.title]);
 
   async function handleLoadMore(options?: StartLoadMoreOptions) {
-    if (!nextPageToken) return;
-
-    const request = getRequestController().startLoadMore(options);
-    if (!request) return;
-
     const activeThemeKey = resolvedTheme.key;
     const activeThemeQuery = resolvedTheme.query;
     const activeThemeMood = resolvedTheme.title;
-    const pageToken = nextPageToken;
+    const controller = getRequestController();
+    const isManual = options?.manual === true;
+    const columns = getCurrentTrackGridColumnCount();
+    const currentVisibleCount = filterVisibleFocusTracks(tracksRef.current).length;
+    const tracksNeeded = getTracksToLoadForNextRow(currentVisibleCount, columns);
+    const currentThemeBuffer =
+      bufferedStateRef.current.theme === activeThemeKey
+        ? bufferedStateRef.current.tracks
+        : [];
+
+    const bufferedResult = takeNextRowFromBuffer(
+      tracksRef.current,
+      currentThemeBuffer,
+      tracksNeeded
+    );
+    const canRevealFromBufferOnly =
+      bufferedResult.taken.length >= tracksNeeded ||
+      (bufferedResult.taken.length > 0 && !nextPageToken);
+
+    if (canRevealFromBufferOnly) {
+      if (
+        controller.isPrimaryInFlight() ||
+        controller.isLoadMoreInFlight() ||
+        (!isManual && controller.isAutoLoadMorePaused())
+      ) {
+        return;
+      }
+
+      setLoadMoreError(null);
+      setError(null);
+      updateBufferedTracks(activeThemeKey, bufferedResult.remaining);
+      setTracks((previousTracks) => mergeUniqueTracks(previousTracks, bufferedResult.taken));
+      return;
+    }
+
+    if (!nextPageToken) return;
+
+    const request = controller.startLoadMore(options);
+    if (!request) return;
+
+    let pageToken: string | null = nextPageToken;
+    let workingBuffer = appendUniqueVisibleTracksToBuffer(
+      tracksRef.current,
+      currentThemeBuffer,
+      []
+    );
+    const fetchedBatches: Array<{ videos: YoutubeVideo[]; timestamp: number }> = [];
     let failed = false;
     setIsLoadingMore(true);
     setLoadMoreError(null);
     setError(null);
 
     try {
-      const { videos, nextPageToken: newNextPageToken } = await fetchYoutubeSearchPage(
-        activeThemeQuery,
-        {
-          pageToken,
-          signal: request.signal,
+      let fetchAttempts = 0;
+      while (
+        workingBuffer.length < tracksNeeded &&
+        pageToken &&
+        fetchAttempts < MAX_LOAD_MORE_FETCHES_PER_ROW
+      ) {
+        fetchAttempts += 1;
+        const { videos, nextPageToken: newNextPageToken } = await fetchYoutubeSearchPage(
+          activeThemeQuery,
+          {
+            pageToken,
+            signal: request.signal,
+          }
+        );
+        if (!request.isCurrent()) return;
+
+        pageToken = newNextPageToken;
+        setPagination({ theme: activeThemeKey, nextPageToken: newNextPageToken });
+
+        if (videos.length === 0) {
+          break;
         }
-      );
-      if (!request.isCurrent()) return;
 
-      setPagination({ theme: activeThemeKey, nextPageToken: newNextPageToken });
-
-      if (videos.length === 0) {
-        return;
+        const timestamp = getTimestamp();
+        const moreTracks = createFallbackTracks(videos, {
+          reason: "From additional theme search results",
+          timestamp,
+        });
+        workingBuffer = appendUniqueVisibleTracksToBuffer(
+          tracksRef.current,
+          workingBuffer,
+          moreTracks
+        );
+        fetchedBatches.push({ videos, timestamp });
       }
 
-      const timestamp = getTimestamp();
-      const moreTracks = createFallbackTracks(videos, {
-        reason: "From additional theme search results",
-        timestamp,
-      });
+      if (!request.isCurrent()) return;
 
-      setTracks((previousTracks) => mergeUniqueTracks(previousTracks, moreTracks));
-      enrichTracksInBackground(videos, activeThemeMood, timestamp);
+      const { taken, remaining } = takeNextRowFromBuffer(
+        tracksRef.current,
+        workingBuffer,
+        tracksNeeded
+      );
+      updateBufferedTracks(activeThemeKey, remaining);
+
+      if (taken.length > 0) {
+        setTracks((previousTracks) => mergeUniqueTracks(previousTracks, taken));
+      }
+
+      for (const batch of fetchedBatches) {
+        enrichTracksInBackground(
+          activeThemeKey,
+          batch.videos,
+          activeThemeMood,
+          batch.timestamp
+        );
+      }
     } catch (error) {
       if (!request.isCurrent() || isAbortError(error)) {
         return;
+      }
+      if (fetchedBatches.length > 0) {
+        updateBufferedTracks(activeThemeKey, workingBuffer);
       }
       failed = true;
       console.error("Error loading more tracks:", error);
@@ -247,19 +375,31 @@ export default function ThemePage() {
     loadMoreHandlerRef.current = handleLoadMore;
   });
 
+  const hasTracks = tracks.length > 0;
+  const hasMoreTracks = bufferedTracks.length > 0 || Boolean(nextPageToken);
+  const canObserveLoadMore =
+    !isLoading && hasLoadedThemeTracks && hasTracks && hasMoreTracks && !loadMoreError;
+
   useEffect(() => {
     const sentinel = loadMoreSentinelRef.current;
-    if (!sentinel || !nextPageToken || loadMoreError) return;
+    if (!sentinel || !canObserveLoadMore) return;
 
-    const observer = new IntersectionObserver(([entry]) => {
-      if (entry?.isIntersecting && !isLoadingMore) {
-        void loadMoreHandlerRef.current();
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (entry?.isIntersecting) {
+          void loadMoreHandlerRef.current();
+        }
+      },
+      {
+        root: null,
+        rootMargin: "0px",
+        threshold: 0,
       }
-    });
+    );
 
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [nextPageToken, isLoadingMore, loadMoreError, tracks.length]);
+  }, [canObserveLoadMore]);
 
   function handlePlayNext() {
     if (!currentTrack || tracks.length === 0) return;
@@ -322,7 +462,7 @@ export default function ThemePage() {
                 currentTrack={currentTrack}
                 onSelectTrack={handleSelectTrack}
               />
-              {nextPageToken && (
+              {hasMoreTracks && (
                 <section ref={loadMoreSentinelRef} className="w-full bg-black px-8 pb-12">
                   <div className="mx-auto flex max-w-3xl flex-col items-center gap-3">
                     {isLoadingMore && (

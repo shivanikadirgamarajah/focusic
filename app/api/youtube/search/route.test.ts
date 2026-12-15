@@ -89,6 +89,9 @@ describe("GET /api/youtube/search", () => {
       new Request("http://localhost/api/youtube/search?q=ambient+study")
     );
 
+    const searchRequestUrl = new URL(String(fetchMock.mock.calls[0]?.[0]));
+    expect(searchRequestUrl.searchParams.get("maxResults")).toBe("12");
+
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({
       nextPageToken: "NEXT_TOKEN",

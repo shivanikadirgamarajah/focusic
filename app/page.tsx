@@ -5,7 +5,12 @@ import MusicSearch from "@/app/components/MusicSearch";
 import TrackPlayer from "@/app/components/TrackPlayer";
 import TrackList from "@/app/components/TrackList";
 import { useMusic } from "@/app/context/MusicContext";
-import { createFallbackTracks, type FallbackVideo, type Track } from "@/app/types";
+import {
+  createFallbackTracks,
+  filterVisibleFocusTracks,
+  type FallbackVideo,
+  type Track,
+} from "@/app/types";
 import { pickRandomNextTrack } from "@/app/lib/shuffle";
 import { readLikedSongs } from "@/app/lib/likedSongs";
 import { readFocusActivity } from "@/app/utils/focusActivity";
@@ -20,6 +25,15 @@ import {
   type TrackFeedRequestController,
   type TrackRequestHandle,
 } from "@/app/lib/trackRequests";
+import {
+  MAX_LOAD_MORE_FETCHES_PER_ROW,
+  appendUniqueVisibleTracksToBuffer,
+  applyClassifiedTracksToBuffer,
+  getCurrentTrackGridColumnCount,
+  getTracksToLoadForNextRow,
+  splitInitialTracksForGrid,
+  takeNextRowFromBuffer,
+} from "@/app/lib/trackRows";
 
 type UserPreferences = {
   workType?: string;
@@ -79,11 +93,13 @@ export default function Home() {
   const [isSearching, setIsSearching] = useState(false);
   const [hasPerformedSearch, setHasPerformedSearch] = useState(false);
   const [nextPageToken, setNextPageToken] = useState<string | null>(null);
+  const [bufferedTracks, setBufferedTracks] = useState<Track[]>([]);
   const [lastSearchQuery, setLastSearchQuery] = useState<string | null>(null);
   const [userPreferences, setUserPreferences] = useState<UserPreferences | null>(null);
   const loadMoreSentinelRef = useRef<HTMLElement>(null);
   const loadMoreHandlerRef = useRef<(options?: StartLoadMoreOptions) => Promise<void>>(async () => { });
   const tracksRef = useRef(tracks);
+  const bufferedTracksRef = useRef<Track[]>([]);
   const currentTrackRef = useRef(currentTrack);
   const requestControllerRef = useRef<TrackFeedRequestController | null>(null);
 
@@ -94,6 +110,17 @@ export default function Home() {
   useEffect(() => {
     currentTrackRef.current = currentTrack;
   }, [currentTrack]);
+
+  function updateBufferedTracks(
+    nextOrUpdater: Track[] | ((previous: Track[]) => Track[])
+  ) {
+    const next =
+      typeof nextOrUpdater === "function"
+        ? nextOrUpdater(bufferedTracksRef.current)
+        : nextOrUpdater;
+    bufferedTracksRef.current = next;
+    setBufferedTracks(next);
+  }
 
   function getRequestController(): TrackFeedRequestController {
     if (!requestControllerRef.current) {
@@ -134,6 +161,9 @@ export default function Home() {
 
         setTracks((previousTracks) =>
           applyClassifiedTracks(previousTracks, classifiedTracks, batchVideoIds)
+        );
+        updateBufferedTracks((previousBuffer) =>
+          applyClassifiedTracksToBuffer(previousBuffer, classifiedTracks, batchVideoIds)
         );
       } catch (classifyError) {
         if (!enrichRequest.isCurrent() || isAbortError(classifyError)) {
@@ -304,10 +334,17 @@ export default function Home() {
       if (videos.length === 0) return;
 
       const timestamp = getTimestamp();
-      const tracksToDisplay = createFallbackTracks(videos, {
+      const fallbackTracks = createFallbackTracks(videos, {
         reason: "From default recommendations",
         timestamp,
       });
+      const { visibleTracks: tracksToDisplay, bufferedTracks: nextBufferedTracks } =
+        splitInitialTracksForGrid(
+          fallbackTracks,
+          getCurrentTrackGridColumnCount(),
+          Boolean(fetchedNextPageToken)
+        );
+      updateBufferedTracks(nextBufferedTracks);
       const latestTracks = tracksRef.current;
       const latestCurrentTrack = currentTrackRef.current;
       const isSame =
@@ -358,11 +395,18 @@ export default function Home() {
       }
 
       const timestamp = getTimestamp();
-      const initialTracks = createFallbackTracks(videos, {
+      const fallbackTracks = createFallbackTracks(videos, {
         reason: "From search results",
         timestamp,
       });
+      const { visibleTracks: initialTracks, bufferedTracks: nextBufferedTracks } =
+        splitInitialTracksForGrid(
+          fallbackTracks,
+          getCurrentTrackGridColumnCount(),
+          Boolean(fetchedNextPageToken)
+        );
 
+      updateBufferedTracks(nextBufferedTracks);
       setTracks(initialTracks);
       if (initialTracks.length > 0) {
         // Only set currentTrack if not already set to first result
@@ -397,44 +441,116 @@ export default function Home() {
   }
 
   async function handleLoadMore(options?: StartLoadMoreOptions) {
-    if (!lastSearchQuery || !nextPageToken || isSearching) return;
+    if (isSearching) return;
 
-    const request = getRequestController().startLoadMore(options);
+    const controller = getRequestController();
+    const isManual = options?.manual === true;
+    const columns = getCurrentTrackGridColumnCount();
+    const currentVisibleCount = filterVisibleFocusTracks(tracksRef.current).length;
+    const tracksNeeded = getTracksToLoadForNextRow(currentVisibleCount, columns);
+
+    const bufferedResult = takeNextRowFromBuffer(
+      tracksRef.current,
+      bufferedTracksRef.current,
+      tracksNeeded
+    );
+    const canRevealFromBufferOnly =
+      bufferedResult.taken.length >= tracksNeeded ||
+      (bufferedResult.taken.length > 0 && (!nextPageToken || !lastSearchQuery));
+
+    if (canRevealFromBufferOnly) {
+      if (
+        controller.isPrimaryInFlight() ||
+        controller.isLoadMoreInFlight() ||
+        (!isManual && controller.isAutoLoadMorePaused())
+      ) {
+        return;
+      }
+
+      setLoadMoreError(null);
+      updateBufferedTracks(bufferedResult.remaining);
+      setTracks((previousTracks) => mergeUniqueTracks(previousTracks, bufferedResult.taken));
+      return;
+    }
+
+    if (!lastSearchQuery || !nextPageToken) return;
+
+    const request = controller.startLoadMore(options);
     if (!request) return;
 
     const queryToFetch = lastSearchQuery;
-    const pageTokenToFetch = nextPageToken;
+    let pageTokenToFetch: string | null = nextPageToken;
+    let workingBuffer = appendUniqueVisibleTracksToBuffer(
+      tracksRef.current,
+      bufferedTracksRef.current,
+      []
+    );
+    const fetchedBatches: Array<{ videos: FallbackVideo[]; timestamp: number }> = [];
     let failed = false;
     setIsLoadingMore(true);
     setLoadMoreError(null);
 
     try {
-      const { videos, nextPageToken: newNextPageToken } = await fetchYoutubeSearchPage(
-        queryToFetch,
-        {
-          pageToken: pageTokenToFetch,
-          signal: request.signal,
+      let fetchAttempts = 0;
+      while (
+        workingBuffer.length < tracksNeeded &&
+        pageTokenToFetch &&
+        fetchAttempts < MAX_LOAD_MORE_FETCHES_PER_ROW
+      ) {
+        fetchAttempts += 1;
+        const { videos, nextPageToken: newNextPageToken } = await fetchYoutubeSearchPage(
+          queryToFetch,
+          {
+            pageToken: pageTokenToFetch,
+            signal: request.signal,
+          }
+        );
+        if (!request.isCurrent()) return;
+
+        pageTokenToFetch = newNextPageToken;
+        setNextPageToken(newNextPageToken);
+
+        if (videos.length === 0) {
+          break;
         }
-      );
-      if (!request.isCurrent()) return;
 
-      setNextPageToken(newNextPageToken);
-
-      if (videos.length === 0) {
-        return;
+        const timestamp = getTimestamp();
+        const moreTracks = createFallbackTracks(videos, {
+          reason: "From additional search results",
+          timestamp,
+        });
+        workingBuffer = appendUniqueVisibleTracksToBuffer(
+          tracksRef.current,
+          workingBuffer,
+          moreTracks
+        );
+        fetchedBatches.push({ videos, timestamp });
       }
 
-      const timestamp = getTimestamp();
-      const moreTracks = createFallbackTracks(videos, {
-        reason: "From additional search results",
-        timestamp,
-      });
+      if (!request.isCurrent()) return;
 
-      setTracks((previousTracks) => mergeUniqueTracks(previousTracks, moreTracks));
-      enrichTracksInBackground(videos, queryToFetch, { timestamp });
+      const { taken, remaining } = takeNextRowFromBuffer(
+        tracksRef.current,
+        workingBuffer,
+        tracksNeeded
+      );
+      updateBufferedTracks(remaining);
+
+      if (taken.length > 0) {
+        setTracks((previousTracks) => mergeUniqueTracks(previousTracks, taken));
+      }
+
+      for (const batch of fetchedBatches) {
+        enrichTracksInBackground(batch.videos, queryToFetch, {
+          timestamp: batch.timestamp,
+        });
+      }
     } catch (error) {
       if (!request.isCurrent() || isAbortError(error)) {
         return;
+      }
+      if (fetchedBatches.length > 0) {
+        updateBufferedTracks(workingBuffer);
       }
       failed = true;
       console.error("Error loading more tracks:", error);
@@ -450,20 +566,24 @@ export default function Home() {
     loadMoreHandlerRef.current = handleLoadMore;
   });
 
+  const hasTracks = tracks.length > 0;
+  const hasMoreTracks = bufferedTracks.length > 0 || Boolean(nextPageToken);
+  const canObserveLoadMore =
+    hasTracks && hasMoreTracks && !isSearching && !loadMoreError;
 
   useEffect(() => {
     const sentinel = loadMoreSentinelRef.current;
-    if (!sentinel || !nextPageToken || isSearching || loadMoreError) return;
+    if (!sentinel || !canObserveLoadMore) return;
 
     const observer = new IntersectionObserver(
       ([entry]) => {
-        if (entry?.isIntersecting && !isLoadingMore) {
+        if (entry?.isIntersecting) {
           void loadMoreHandlerRef.current();
         }
       },
       {
         root: null,
-        rootMargin: "0px 0px 50% 0px",
+        rootMargin: "0px",
         threshold: 0,
       }
     );
@@ -471,11 +591,12 @@ export default function Home() {
     observer.observe(sentinel);
 
     return () => observer.disconnect();
-  }, [nextPageToken, isLoadingMore, isSearching, loadMoreError, tracks.length]);
+  }, [canObserveLoadMore]);
 
 
   function handleSearchStart() {
     getRequestController().resetFeed();
+    updateBufferedTracks([]);
     setIsLoadingRecommendations(false);
     setIsLoadingMore(false);
     setLoadMoreError(null);
@@ -496,18 +617,25 @@ export default function Home() {
     }
   ) {
     getRequestController().resetFeed();
+    const { visibleTracks: initialVisibleTracks, bufferedTracks: nextBufferedTracks } =
+      splitInitialTracksForGrid(
+        initialTracks,
+        getCurrentTrackGridColumnCount(),
+        Boolean(metadata?.nextPageToken)
+      );
     setIsLoadingRecommendations(false);
     setIsLoadingMore(false);
     setLoadMoreError(null);
     setHasPerformedSearch(true);
     setLastSearchQuery(metadata?.query || null);
     setNextPageToken(metadata?.nextPageToken || null);
-    setTracks(initialTracks);
-    if (initialTracks.length > 0) {
+    updateBufferedTracks(nextBufferedTracks);
+    setTracks(initialVisibleTracks);
+    if (initialVisibleTracks.length > 0) {
       // Only set currentTrack if not already set to first result
       const latestCurrentTrack = currentTrackRef.current;
-      if (!latestCurrentTrack || latestCurrentTrack.videoId !== initialTracks[0]?.videoId) {
-        setCurrentTrack(initialTracks[0]);
+      if (!latestCurrentTrack || latestCurrentTrack.videoId !== initialVisibleTracks[0]?.videoId) {
+        setCurrentTrack(initialVisibleTracks[0]);
       }
     }
     if (metadata?.videos && metadata.videos.length > 0 && metadata.mood) {
@@ -557,7 +685,7 @@ export default function Home() {
         onSelectTrack={handleSelectTrack}
       />
 
-      {nextPageToken && tracks.length > 0 && (
+      {hasMoreTracks && hasTracks && (
         <section ref={loadMoreSentinelRef} className="w-full bg-black px-8 pb-12">
           <div className="mx-auto flex max-w-3xl flex-col items-center gap-3">
             {isLoadingMore && (

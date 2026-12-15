@@ -173,7 +173,7 @@ export async function GET(req: Request) {
     youtubeUrl.searchParams.set("part", "snippet");
     youtubeUrl.searchParams.set("q", q);
     youtubeUrl.searchParams.set("type", "video");
-    youtubeUrl.searchParams.set("maxResults", "10");
+    youtubeUrl.searchParams.set("maxResults", "12");
     if (pageToken) {
       youtubeUrl.searchParams.set("pageToken", pageToken);
     }

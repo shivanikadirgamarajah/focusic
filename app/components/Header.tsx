@@ -24,7 +24,6 @@ export default function Header() {
     <header className="border-b border-gray-800 bg-gradient-to-r from-gray-950 to-black">
       <div className="w-full px-4 sm:px-6 md:px-8 py-3 sm:py-4 flex items-center justify-between">
         <Link href="/" className="flex items-center gap-2 group" onClick={handleLinkClick}>
-          
           <div>
             <h1 className="text-3xl sm:text-5xl font-bold text-white group-hover:text-blue-400 transition">
               Focusic

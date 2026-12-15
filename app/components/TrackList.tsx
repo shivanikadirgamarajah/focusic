@@ -93,9 +93,6 @@ export default function TrackList({
               <p className="text-xs text-gray-400 mt-1">
                 {track.genre}
               </p>
-              <p className="text-xs text-blue-400 mt-1">
-                Score: {track.focusScore}/10
-              </p>
               {track.duration && (
                 <p className="text-[15px] font-bold text-white mt-2">
                   Duration: {track.duration}

@@ -106,11 +106,6 @@ export default function TrackPlayer({
               <strong>Genre:</strong> {track.genre}
             </p>
           )}
-          {track.focusScore && (
-            <p>
-              <strong>Focus score:</strong> {track.focusScore}/10
-            </p>
-          )}
           {track.bestFor && (
             <p>
               <strong>Best for:</strong> {track.bestFor}

@@ -161,6 +161,7 @@ Do not add explanations or markdown.
 
     const completion = await groq.chat.completions.create({
       model: "openai/gpt-oss-20b",
+      response_format: { type: "json_object" },
       messages: [
         {
           role: "user",

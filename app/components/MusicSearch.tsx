@@ -2,12 +2,19 @@
 
 import { useEffect, useRef, useState } from "react";
 import TypedText from "./TypedText";
-import { Track } from "@/app/types";
+import { createFallbackTracks, Track } from "@/app/types";
 import {
   createTrackFeedRequestController,
   isAbortError,
   type TrackFeedRequestController,
 } from "@/app/lib/trackRequests";
+import { extractYoutubeVideoId } from "@/app/lib/youtube";
+
+const SEARCH_PLACEHOLDER_STRINGS = [
+  "what you are doing",
+  "how you are feeling",
+  "what vibe you want",
+];
 
 interface MusicSearchProps {
   onSearch: (tracks: Track[], metadata?: { query: string; nextPageToken: string | null }) => void;
@@ -42,24 +49,37 @@ export default function MusicSearch({
   }, []);
 
   async function handleSearch() {
-    if (!mood) return;
+    if (isLoading || loading) return;
 
-    const queryMood = mood;
+    const queryMood = mood.trim();
+    if (!queryMood) return;
+
     const request = getRequestController().startPrimary();
 
     // Track search in history
-    const searchHistory = JSON.parse(localStorage.getItem("searchHistory") || "[]");
-    searchHistory.push(queryMood);
-    localStorage.setItem("searchHistory", JSON.stringify(searchHistory.slice(-20))); // Keep last 20
+    try {
+      const storedHistory = JSON.parse(localStorage.getItem("searchHistory") || "[]");
+      const searchHistory = Array.isArray(storedHistory) ? storedHistory : [];
+      searchHistory.push(queryMood);
+      localStorage.setItem("searchHistory", JSON.stringify(searchHistory.slice(-20)));
+    } catch (error) {
+      console.warn("Unable to update search history:", error);
+    }
+
+    const directVideoId = extractYoutubeVideoId(queryMood);
+    const searchQuery = directVideoId ? queryMood : `${queryMood} ambient focus music`;
 
     setIsLoading(true);
     onSearchStart?.();
     try {
       const ytRes = await fetch(
-        `/api/youtube/search?q=${encodeURIComponent(queryMood + " ambient focus music")}`,
+        `/api/youtube/search?q=${encodeURIComponent(searchQuery)}`,
         { signal: request.signal }
       );
       if (!request.isCurrent()) return;
+      if (!ytRes.ok) {
+        throw new Error(`YouTube search failed (HTTP ${ytRes.status})`);
+      }
 
       const { videos, nextPageToken } = await ytRes.json();
       if (!request.isCurrent()) return;
@@ -68,42 +88,65 @@ export default function MusicSearch({
         throw new Error("No tracks found");
       }
 
-      const aiRes = await fetch("/api/ai/classify", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mood: queryMood, tracks: videos }),
-        signal: request.signal,
-      });
-      if (!request.isCurrent()) return;
+      let tracksToDisplay: Track[];
+      if (directVideoId) {
+        tracksToDisplay = createFallbackTracks(videos, {
+          reason: "Direct YouTube link",
+          timestamp: Date.now(),
+        });
+      } else {
+        try {
+          const aiRes = await fetch("/api/ai/classify", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ mood: queryMood, tracks: videos }),
+            signal: request.signal,
+          });
+          if (!request.isCurrent()) return;
+          if (!aiRes.ok) {
+            throw new Error(`Classify API returned ${aiRes.status}`);
+          }
 
-      console.log("AI response status:", aiRes.status);
+          const aiData = await aiRes.json();
+          if (!request.isCurrent()) return;
 
-      const aiData = await aiRes.json();
-      if (!request.isCurrent()) return;
+          if (!aiData.result) {
+            throw new Error("Classify API returned no result");
+          }
 
-      console.log("AI response data:", aiData);
+          const classifiedTracks = JSON.parse(aiData.result) as Track[];
+          if (!Array.isArray(classifiedTracks) || classifiedTracks.length === 0) {
+            throw new Error("Classify API returned no tracks");
+          }
 
-      if (!aiData.result) {
-        throw new Error("No Fresult in AI response");
+          const durationMap: Record<string, string> = {};
+          videos.forEach((video: Track) => {
+            if (video.duration) {
+              durationMap[video.videoId] = video.duration;
+            }
+          });
+          tracksToDisplay = classifiedTracks
+            .map((track) => ({
+              ...track,
+              duration: durationMap[track.videoId] || track.duration,
+            }))
+            .sort((a, b) => (b.focusScore || 0) - (a.focusScore || 0));
+        } catch (classifyError) {
+          if (!request.isCurrent() || isAbortError(classifyError)) {
+            return;
+          }
+          console.warn("Classify API error, using fallback:", classifyError);
+          tracksToDisplay = createFallbackTracks(videos, {
+            reason: "From search results",
+            timestamp: Date.now(),
+          });
+        }
       }
 
-      const classifiedTracks = JSON.parse(aiData.result);
-      console.log("Classified tracks:", classifiedTracks);
-      const durationMap: Record<string, string> = {};
-      videos.forEach((video: Track) => {
-        if (video.duration) {
-          durationMap[video.videoId] = video.duration;
-        }
-      });
-      const tracksWithDurations = classifiedTracks.map((track: Track) => ({
-        ...track,
-        duration: durationMap[track.videoId] || track.duration,
-      }));
-
       if (!request.isCurrent()) return;
 
-      onSearch(tracksWithDurations, {
-        query: `${queryMood} ambient focus music`,
+      onSearch(tracksToDisplay, {
+        query: searchQuery,
         nextPageToken: nextPageToken || null,
       });
     } catch (error) {
@@ -126,18 +169,14 @@ export default function MusicSearch({
         <input
           value={mood}
           onChange={(e) => setMood(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && handleSearch()}
+          onKeyDown={(e) => e.key === "Enter" && !isLoading && !loading && handleSearch()}
           placeholder=""
           className="w-full rounded-lg px-4 py-3 text-black bg-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
         />
         {!mood && (
           <div className="absolute left-4 top-3 text-gray-500 pointer-events-none">
             <TypedText
-              strings={[
-                "what you are doing",
-                "how you are feeling",
-                "what vibe you want"
-              ]}
+              strings={SEARCH_PLACEHOLDER_STRINGS}
               typeSpeed={30}
               backSpeed={20}
               backDelay={1500}
@@ -149,7 +188,7 @@ export default function MusicSearch({
       </div>
       <button
         onClick={handleSearch}
-        disabled={isLoading || !mood || loading}
+        disabled={isLoading || !mood.trim() || loading}
         className="rounded-lg bg-white px-5 py-3 font-semibold text-black disabled:opacity-50 hover:bg-gray-100 transition"
       >
         {isLoading ? "Loading..." : "Start"}

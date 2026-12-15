@@ -5,6 +5,8 @@ import Link from "next/link";
 import PomodoroTimer from "@/app/components/PomodoroTimer";
 import Onboarding, { UserPreferences } from "@/app/components/Onboarding";
 import QuickSettings from "@/app/components/QuickSettings";
+import { parseStoredUserPreferences } from "@/app/lib/onboarding";
+import { USER_PREFERENCES_UPDATED_EVENT } from "@/app/lib/timer";
 
 export default function TimerPage() {
   const [showOnboarding, setShowOnboarding] = useState(false);
@@ -12,21 +14,41 @@ export default function TimerPage() {
   const [preferences, setPreferences] = useState<UserPreferences | null>(null);
 
   useEffect(() => {
-    const saved = localStorage.getItem("userPreferences");
-    const timer = window.setTimeout(() => {
-      if (saved) {
-        try {
-          setPreferences(JSON.parse(saved) as UserPreferences);
-        } catch (error) {
-          console.error("Error loading user preferences:", error);
+    const syncPreferences = () => {
+      try {
+        const saved = localStorage.getItem("userPreferences");
+        const parsed = parseStoredUserPreferences(saved);
+        if (parsed) {
+          setPreferences(parsed);
+          setShowOnboarding(false);
+        } else {
+          setPreferences(null);
+          setShowQuickSettings(false);
           setShowOnboarding(true);
         }
-      } else {
+      } catch (error) {
+        console.error("Error loading user preferences:", error);
+        setPreferences(null);
+        setShowQuickSettings(false);
         setShowOnboarding(true);
       }
-    }, 0);
+    };
 
-    return () => window.clearTimeout(timer);
+    const timer = window.setTimeout(syncPreferences, 0);
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === "userPreferences") {
+        syncPreferences();
+      }
+    };
+
+    window.addEventListener(USER_PREFERENCES_UPDATED_EVENT, syncPreferences);
+    window.addEventListener("storage", handleStorage);
+
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener(USER_PREFERENCES_UPDATED_EVENT, syncPreferences);
+      window.removeEventListener("storage", handleStorage);
+    };
   }, []);
 
   function handleOnboardingComplete(prefs: UserPreferences) {
@@ -37,7 +59,7 @@ export default function TimerPage() {
   return (
     <main className="min-h-screen bg-black text-white p-8">
       {showOnboarding && <Onboarding onComplete={handleOnboardingComplete} />}
-      {showQuickSettings && (
+      {showQuickSettings && preferences && (
         <QuickSettings
           preferences={preferences}
           onSave={setPreferences}
@@ -64,12 +86,15 @@ export default function TimerPage() {
           >
             ← Back to Home
           </Link>
-          <button
-            onClick={() => setShowQuickSettings(true)}
-            className="rounded-lg border border-gray-700 px-5 py-3 font-semibold hover:bg-gray-900 transition"
-          >
-            Adjust Timer
-          </button>
+          {preferences && (
+            <button
+              type="button"
+              onClick={() => setShowQuickSettings(true)}
+              className="rounded-lg border border-gray-700 px-5 py-3 font-semibold hover:bg-gray-900 transition"
+            >
+              Adjust Timer
+            </button>
+          )}
         </div>
       </div>
     </main>

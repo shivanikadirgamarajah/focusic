@@ -163,4 +163,77 @@ describe("POST /api/ai/classify", () => {
       },
     ]);
   });
+
+  it("normalizes string focusScore, preserves input metadata, and drops hallucinated videoIds", async () => {
+    const createMock = vi.fn().mockResolvedValue({
+      choices: [
+        {
+          finish_reason: "stop",
+          message: {
+            content: JSON.stringify({
+              tracks: [
+                {
+                  videoId: "abc123",
+                  title: "Mutated Title",
+                  thumbnail: "https://evil.example/thumb.jpg",
+                  channel: "Mutated Channel",
+                  genre: "lofi",
+                  focusScore: "8.5",
+                  reason: "Calm instrumental beats.",
+                  bestFor: "coding",
+                },
+                {
+                  videoId: "hallucinated-id",
+                  title: "Fake Track",
+                  focusScore: 9,
+                },
+              ],
+            }),
+          },
+        },
+      ],
+    });
+
+    vi.doMock("groq-sdk", () => ({
+      default: class MockGroq {
+        chat = { completions: { create: createMock } };
+      },
+    }));
+
+    const { POST } = await import("./route");
+    process.env.GROQ_API_KEY = "test-groq-key";
+
+    const response = await POST(
+      new Request("http://localhost/api/ai/classify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mood: "coding",
+          tracks: [
+            {
+              videoId: "abc123",
+              title: "Original Title",
+              thumbnail: "https://example.com/original.jpg",
+              channel: "Original Channel",
+            },
+          ],
+        }),
+      })
+    );
+
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { result: string };
+    expect(JSON.parse(body.result)).toEqual([
+      {
+        videoId: "abc123",
+        title: "Original Title",
+        thumbnail: "https://example.com/original.jpg",
+        channel: "Original Channel",
+        genre: "lofi",
+        focusScore: 8.5,
+        reason: "Calm instrumental beats.",
+        bestFor: "coding",
+      },
+    ]);
+  });
 });

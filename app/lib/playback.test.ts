@@ -11,6 +11,7 @@ import {
   EMBED_BLOCKED_SKIPPING_NOTICE,
   findNextTrack,
   findNextUnblockedTrack,
+  getReadyPlayer,
   isEmbedBlockedError,
   PlaybackProgressPlayer,
   PlaybackProgressSnapshot,
@@ -20,6 +21,9 @@ import {
   resolveEndedTrackAction,
   ScrubDragEventTarget,
   startProgressPolling,
+  syncPlayStateToPlayer,
+  syncTrackToPlayer,
+  YouTubePlaybackControllerPlayer,
   YouTubePlayerStates,
 } from "./playback";
 
@@ -1469,6 +1473,339 @@ describe("Playback embed-blocked helpers", () => {
         expect(loadedVideoIds).toEqual(["track-2", "track-3", "track-1"]);
 
         controller.cancel();
+      });
+    });
+
+    describe("YouTube player readiness gating", () => {
+      const playerStates: YouTubePlayerStates = {
+        UNSTARTED: -1,
+        ENDED: 0,
+        PLAYING: 1,
+        PAUSED: 2,
+        BUFFERING: 3,
+        CUED: 5,
+      };
+
+      const createMockPlayer = (initialState = playerStates.UNSTARTED) => {
+        let state = initialState;
+        const player = {
+          loadVideoById: vi.fn<(videoId: string) => void>(),
+          cueVideoById: vi.fn<(videoId: string) => void>(),
+          playVideo: vi.fn<() => void>(),
+          pauseVideo: vi.fn<() => void>(),
+          stopVideo: vi.fn<() => void>(),
+          getPlayerState: vi.fn<() => number>(() => state),
+          setState: (nextState: number) => {
+            state = nextState;
+          },
+        } satisfies YouTubePlaybackControllerPlayer & {
+          setState: (nextState: number) => void;
+        };
+        return player;
+      };
+
+      it("returns null from getReadyPlayer until the player exists and is ready", () => {
+        const player = createMockPlayer();
+
+        expect(getReadyPlayer(null, false)).toBeNull();
+        expect(getReadyPlayer(null, true)).toBeNull();
+        expect(getReadyPlayer(player, false)).toBeNull();
+        expect(getReadyPlayer(player, true)).toBe(player);
+      });
+
+      it("does not invoke player methods or markPlaybackTransition on track change before onReady", () => {
+        const player = createMockPlayer();
+        const playbackSync = {
+          markPlaybackTransition: vi.fn(),
+          markPlaybackStopped: vi.fn(),
+        };
+        const onBlockedTrack = vi.fn();
+
+        const playResult = syncTrackToPlayer({
+          player,
+          isPlayerReady: false,
+          videoId: "track-2",
+          isPlaying: true,
+          blockedVideoIds: new Set(),
+          playbackSync,
+          onBlockedTrack,
+        });
+
+        const pauseResult = syncTrackToPlayer({
+          player,
+          isPlayerReady: false,
+          videoId: "track-3",
+          isPlaying: false,
+          blockedVideoIds: new Set(),
+          playbackSync,
+          onBlockedTrack,
+        });
+
+        const emptyResult = syncTrackToPlayer({
+          player,
+          isPlayerReady: false,
+          videoId: null,
+          isPlaying: false,
+          blockedVideoIds: new Set(),
+          playbackSync,
+          onBlockedTrack,
+        });
+
+        expect(playResult).toBe("not-ready");
+        expect(pauseResult).toBe("not-ready");
+        expect(emptyResult).toBe("not-ready");
+        expect(player.loadVideoById).not.toHaveBeenCalled();
+        expect(player.cueVideoById).not.toHaveBeenCalled();
+        expect(player.stopVideo).not.toHaveBeenCalled();
+        expect(playbackSync.markPlaybackTransition).not.toHaveBeenCalled();
+        expect(playbackSync.markPlaybackStopped).not.toHaveBeenCalled();
+        expect(onBlockedTrack).not.toHaveBeenCalled();
+      });
+
+      it("does not invoke player methods or markPlaybackTransition on play/pause before onReady", () => {
+        const player = createMockPlayer();
+        const playbackSync = {
+          markPlaybackTransition: vi.fn(),
+          markPlaybackStopped: vi.fn(),
+        };
+        const onBlockedTrack = vi.fn();
+
+        const playResult = syncPlayStateToPlayer({
+          player,
+          isPlayerReady: false,
+          activeVideoId: "track-1",
+          isPlaying: true,
+          blockedVideoIds: new Set(),
+          youtubeStates: playerStates,
+          playbackSync,
+          onBlockedTrack,
+        });
+
+        const pauseResult = syncPlayStateToPlayer({
+          player,
+          isPlayerReady: false,
+          activeVideoId: "track-1",
+          isPlaying: false,
+          blockedVideoIds: new Set(),
+          youtubeStates: playerStates,
+          playbackSync,
+          onBlockedTrack,
+        });
+
+        expect(playResult).toBe("not-ready");
+        expect(pauseResult).toBe("not-ready");
+        expect(player.getPlayerState).not.toHaveBeenCalled();
+        expect(player.playVideo).not.toHaveBeenCalled();
+        expect(player.pauseVideo).not.toHaveBeenCalled();
+        expect(playbackSync.markPlaybackTransition).not.toHaveBeenCalled();
+        expect(playbackSync.markPlaybackStopped).not.toHaveBeenCalled();
+        expect(onBlockedTrack).not.toHaveBeenCalled();
+      });
+
+      it("loads the latest track and play state only once onReady fires, then allows normal track and playback control", () => {
+        const player = createMockPlayer(playerStates.CUED);
+        const playbackSync = {
+          markPlaybackTransition: vi.fn(),
+          markPlaybackStopped: vi.fn(),
+        };
+        const onBlockedTrack = vi.fn();
+
+        let isPlayerReady = false;
+        let currentVideoId: string | null = "track-1";
+        let isPlaying = false;
+
+        // Player instance exists immediately after new YT.Player(...), before onReady.
+        // Changing track and toggling play state while initializing must be no-ops.
+        currentVideoId = "track-2";
+        expect(
+          syncTrackToPlayer({
+            player,
+            isPlayerReady,
+            videoId: currentVideoId,
+            isPlaying,
+            blockedVideoIds: new Set(),
+            playbackSync,
+            onBlockedTrack,
+          })
+        ).toBe("not-ready");
+
+        isPlaying = true;
+        expect(
+          syncPlayStateToPlayer({
+            player,
+            isPlayerReady,
+            activeVideoId: currentVideoId,
+            isPlaying,
+            blockedVideoIds: new Set(),
+            youtubeStates: playerStates,
+            playbackSync,
+            onBlockedTrack,
+          })
+        ).toBe("not-ready");
+
+        expect(player.loadVideoById).not.toHaveBeenCalled();
+        expect(player.playVideo).not.toHaveBeenCalled();
+        expect(playbackSync.markPlaybackTransition).not.toHaveBeenCalled();
+
+        // onReady fires and loads the latest selected track with the latest play state
+        isPlayerReady = true;
+        expect(
+          syncTrackToPlayer({
+            player,
+            isPlayerReady,
+            videoId: currentVideoId,
+            isPlaying,
+            blockedVideoIds: new Set(),
+            playbackSync,
+            onBlockedTrack,
+          })
+        ).toBe("loaded");
+
+        expect(playbackSync.markPlaybackTransition).toHaveBeenCalledTimes(1);
+        expect(player.loadVideoById).toHaveBeenCalledTimes(1);
+        expect(player.loadVideoById).toHaveBeenCalledWith("track-2");
+
+        // Subsequent play/pause and track changes work normally once ready
+        player.setState(playerStates.PLAYING);
+        expect(
+          syncPlayStateToPlayer({
+            player,
+            isPlayerReady,
+            activeVideoId: currentVideoId,
+            isPlaying: true,
+            blockedVideoIds: new Set(),
+            youtubeStates: playerStates,
+            playbackSync,
+            onBlockedTrack,
+          })
+        ).toBe("already-playing");
+        expect(player.playVideo).not.toHaveBeenCalled();
+
+        isPlaying = false;
+        expect(
+          syncPlayStateToPlayer({
+            player,
+            isPlayerReady,
+            activeVideoId: currentVideoId,
+            isPlaying,
+            blockedVideoIds: new Set(),
+            youtubeStates: playerStates,
+            playbackSync,
+            onBlockedTrack,
+          })
+        ).toBe("paused");
+        expect(playbackSync.markPlaybackStopped).toHaveBeenCalledTimes(1);
+        expect(player.pauseVideo).toHaveBeenCalledTimes(1);
+
+        player.setState(playerStates.PAUSED);
+        isPlaying = true;
+        expect(
+          syncPlayStateToPlayer({
+            player,
+            isPlayerReady,
+            activeVideoId: currentVideoId,
+            isPlaying,
+            blockedVideoIds: new Set(),
+            youtubeStates: playerStates,
+            playbackSync,
+            onBlockedTrack,
+          })
+        ).toBe("played");
+        expect(playbackSync.markPlaybackTransition).toHaveBeenCalledTimes(2);
+        expect(player.playVideo).toHaveBeenCalledTimes(1);
+      });
+
+      it("handles empty, cued, blocked, and already-paused states cleanly when ready", () => {
+        const player = createMockPlayer(playerStates.PAUSED);
+        const playbackSync = {
+          markPlaybackTransition: vi.fn(),
+          markPlaybackStopped: vi.fn(),
+        };
+        const onBlockedTrack = vi.fn();
+
+        expect(
+          syncTrackToPlayer({
+            player,
+            isPlayerReady: true,
+            videoId: null,
+            isPlaying: false,
+            blockedVideoIds: new Set(),
+            playbackSync,
+            onBlockedTrack,
+            stopWhenEmpty: false,
+          })
+        ).toBe("stopped");
+        expect(player.stopVideo).not.toHaveBeenCalled();
+
+        expect(
+          syncTrackToPlayer({
+            player,
+            isPlayerReady: true,
+            videoId: null,
+            isPlaying: false,
+            blockedVideoIds: new Set(),
+            playbackSync,
+            onBlockedTrack,
+            stopWhenEmpty: true,
+          })
+        ).toBe("stopped");
+        expect(player.stopVideo).toHaveBeenCalledTimes(1);
+
+        expect(
+          syncTrackToPlayer({
+            player,
+            isPlayerReady: true,
+            videoId: "track-1",
+            isPlaying: false,
+            blockedVideoIds: new Set(),
+            playbackSync,
+            onBlockedTrack,
+          })
+        ).toBe("cued");
+        expect(player.cueVideoById).toHaveBeenCalledWith("track-1");
+
+        expect(
+          syncTrackToPlayer({
+            player,
+            isPlayerReady: true,
+            videoId: "blocked-1",
+            isPlaying: true,
+            blockedVideoIds: new Set(["blocked-1"]),
+            playbackSync,
+            onBlockedTrack,
+          })
+        ).toBe("blocked");
+        expect(onBlockedTrack).toHaveBeenCalledWith("blocked-1");
+        expect(player.loadVideoById).not.toHaveBeenCalled();
+
+        expect(
+          syncPlayStateToPlayer({
+            player,
+            isPlayerReady: true,
+            activeVideoId: "track-1",
+            isPlaying: false,
+            blockedVideoIds: new Set(),
+            youtubeStates: playerStates,
+            playbackSync,
+            onBlockedTrack,
+          })
+        ).toBe("already-paused");
+        expect(player.pauseVideo).not.toHaveBeenCalled();
+
+        expect(
+          syncPlayStateToPlayer({
+            player,
+            isPlayerReady: true,
+            activeVideoId: "blocked-1",
+            isPlaying: true,
+            blockedVideoIds: new Set(["blocked-1"]),
+            canSkipBlocked: false,
+            youtubeStates: playerStates,
+            playbackSync,
+            onBlockedTrack,
+          })
+        ).toBe("blocked");
+        expect(onBlockedTrack).toHaveBeenCalledTimes(1);
       });
     });
   });

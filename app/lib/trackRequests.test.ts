@@ -2,8 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import type { Track } from "@/app/types";
 import {
   createTrackFeedRequestController,
+  fetchYoutubeSearchPage,
   isAbortError,
   mergeUniqueTracks,
+  resolveNextPageToken,
 } from "./trackRequests";
 
 function makeTrack(videoId: string, title = `Track ${videoId}`): Track {
@@ -367,6 +369,154 @@ describe("trackRequests helpers", () => {
       expect(second.signal.aborted).toBe(false);
       expect(second.isCurrent()).toBe(true);
       expect(second.finish()).toBe(true);
+    });
+
+    it("pauses automatic loadMore retries after a failed request and resumes after a successful manual retry", async () => {
+      const controller = createTrackFeedRequestController();
+      let nextPageToken: string | null = "page-2";
+      let isLoadingMore = false;
+      const fetchCalls: string[] = [];
+
+      const runLoadMore = async (
+        options: { manual?: boolean } | undefined,
+        behavior: "fail" | "succeed"
+      ) => {
+        if (!nextPageToken) return;
+        const request = controller.startLoadMore(options);
+        if (!request) return;
+
+        let failed = false;
+        isLoadingMore = true;
+        fetchCalls.push(options?.manual ? "manual" : "auto");
+
+        try {
+          if (behavior === "fail") {
+            throw new Error("Search API failed: 500 - quota exceeded");
+          }
+          nextPageToken = "page-3";
+        } catch (error) {
+          if (!request.isCurrent() || isAbortError(error)) {
+            return;
+          }
+          failed = true;
+        } finally {
+          if (request.finish({ failed })) {
+            isLoadingMore = false;
+          }
+        }
+      };
+
+      // Initial automatic infinite scroll fails
+      await runLoadMore(undefined, "fail");
+      expect(isLoadingMore).toBe(false);
+      expect(nextPageToken).toBe("page-2");
+      expect(controller.isAutoLoadMorePaused()).toBe(true);
+      expect(fetchCalls).toEqual(["auto"]);
+
+      // Re-triggering IntersectionObserver while sentinel remains in view must NOT loop
+      await runLoadMore(undefined, "fail");
+      await runLoadMore(undefined, "fail");
+      expect(fetchCalls).toEqual(["auto"]);
+
+      // A failing manual retry still keeps automatic retries paused
+      await runLoadMore({ manual: true }, "fail");
+      expect(controller.isAutoLoadMorePaused()).toBe(true);
+      expect(fetchCalls).toEqual(["auto", "manual"]);
+
+      await runLoadMore(undefined, "fail");
+      expect(fetchCalls).toEqual(["auto", "manual"]);
+
+      // A successful manual retry unpauses automatic infinite scroll
+      await runLoadMore({ manual: true }, "succeed");
+      expect(controller.isAutoLoadMorePaused()).toBe(false);
+      expect(nextPageToken).toBe("page-3");
+      expect(fetchCalls).toEqual(["auto", "manual", "manual"]);
+
+      // Subsequent automatic scroll works again
+      await runLoadMore(undefined, "succeed");
+      expect(fetchCalls).toEqual(["auto", "manual", "manual", "auto"]);
+    });
+
+    it("resets autoLoadMorePaused when resetting the feed or starting a new primary request", () => {
+      const controller = createTrackFeedRequestController();
+
+      const failedRequest = controller.startLoadMore();
+      expect(failedRequest).not.toBeNull();
+      expect(failedRequest!.finish({ failed: true })).toBe(true);
+      expect(controller.isAutoLoadMorePaused()).toBe(true);
+      expect(controller.startLoadMore()).toBeNull();
+
+      controller.resetFeed();
+      expect(controller.isAutoLoadMorePaused()).toBe(false);
+
+      const secondFailed = controller.startLoadMore();
+      expect(secondFailed).not.toBeNull();
+      expect(secondFailed!.finish({ failed: true })).toBe(true);
+      expect(controller.isAutoLoadMorePaused()).toBe(true);
+
+      const primary = controller.startPrimary();
+      expect(controller.isAutoLoadMorePaused()).toBe(false);
+      expect(primary.finish()).toBe(true);
+      expect(controller.startLoadMore()).not.toBeNull();
+    });
+  });
+
+  describe("resolveNextPageToken", () => {
+    it("returns null when results are empty, token is missing, or token did not advance", () => {
+      expect(resolveNextPageToken(null, "page-2", 0)).toBeNull();
+      expect(resolveNextPageToken("page-1", null, 5)).toBeNull();
+      expect(resolveNextPageToken("page-1", undefined, 5)).toBeNull();
+      expect(resolveNextPageToken("page-1", "page-1", 5)).toBeNull();
+      expect(resolveNextPageToken("page-1", "page-2", 5)).toBe("page-2");
+    });
+  });
+
+  describe("fetchYoutubeSearchPage", () => {
+    it("throws on non-OK responses with parsed error details", async () => {
+      const fetchImpl = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({ error: "Failed to fetch", details: "Quota exceeded" }),
+          { status: 500, statusText: "Internal Server Error" }
+        )
+      );
+
+      await expect(
+        fetchYoutubeSearchPage("lofi focus", { pageToken: "page-2", fetchImpl })
+      ).rejects.toThrow("Search API failed: 500 - Quota exceeded");
+    });
+
+    it("returns videos and resolves repeated or empty page tokens to null", async () => {
+      const fetchImpl = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            videos: [{ videoId: "v1", title: "Track 1", channel: "Ch" }],
+            nextPageToken: "page-2",
+          }),
+          { status: 200 }
+        )
+      );
+
+      const sameTokenPage = await fetchYoutubeSearchPage("lofi focus", {
+        pageToken: "page-2",
+        fetchImpl,
+      });
+      expect(sameTokenPage.videos).toHaveLength(1);
+      expect(sameTokenPage.nextPageToken).toBeNull();
+
+      const nextTokenPage = await fetchYoutubeSearchPage("lofi focus", {
+        pageToken: "page-1",
+        fetchImpl: vi.fn().mockResolvedValue(
+          new Response(
+            JSON.stringify({
+              videos: [{ videoId: "v2", title: "Track 2", channel: "Ch" }],
+              nextPageToken: "page-2",
+            }),
+            { status: 200 }
+          )
+        ),
+      });
+      expect(nextTokenPage.videos).toHaveLength(1);
+      expect(nextTokenPage.nextPageToken).toBe("page-2");
     });
   });
 });

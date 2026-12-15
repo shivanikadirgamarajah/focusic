@@ -2,91 +2,22 @@
 
 import { useState, useSyncExternalStore } from "react";
 import Link from "next/link";
-import { UserPreferences } from "@/app/components/Onboarding";
 import {
-  focusActivityUpdatedEvent,
-  formatLocalDateKey,
-  readFocusActivity,
-  type ActivityData,
+  getServerStoredPreferencesSnapshot,
+  readStoredPreferences,
+  subscribeToStoredPreferences,
+} from "@/app/lib/onboarding";
+import {
+  getFocusActivitySnapshot,
+  getLocalDateKeySnapshot,
+  getRecentDateKeys,
+  getServerFocusActivitySnapshot,
+  getServerLocalDateKeySnapshot,
+  subscribeToFocusActivity,
+  subscribeToLocalDateKey,
 } from "@/app/utils/focusActivity";
 
-
-
-const preferencesUpdatedEvent = "focusic:userPreferencesUpdated";
-const emptySnapshot: FocusInsightsSnapshot = { preferences: null, activityData: {} };
-let cachedPreferencesJson: string | null = null;
-let cachedActivityJson: string | null = null;
-let cachedSnapshot: FocusInsightsSnapshot = emptySnapshot;
-
-interface FocusInsightsSnapshot {
-  preferences: UserPreferences | null;
-  activityData: ActivityData;
-}
-
 type ActivityRange = "weekly" | "monthly";
-
-function readPreferences(): UserPreferences | null {
-  const saved = window.localStorage.getItem("userPreferences");
-  if (!saved) return null;
-
-  try {
-    return JSON.parse(saved) as UserPreferences;
-  } catch {
-    return null;
-  }
-}
-
-function readInsightsSnapshot(): FocusInsightsSnapshot {
-  if (typeof window === "undefined") {
-    return emptySnapshot;
-  }
-
-  const preferencesJson = window.localStorage.getItem("userPreferences");
-  const activityJson = window.localStorage.getItem("focusActivity");
-
-  if (preferencesJson === cachedPreferencesJson && activityJson === cachedActivityJson) {
-    return cachedSnapshot;
-  }
-
-  cachedPreferencesJson = preferencesJson;
-  cachedActivityJson = activityJson;
-  cachedSnapshot = {
-    preferences: readPreferences(),
-    activityData: readFocusActivity(),
-  };
-
-  return cachedSnapshot;
-}
-
-function subscribeToInsights(onStoreChange: () => void) {
-  if (typeof window === "undefined") {
-    return () => {};
-  }
-
-  window.addEventListener("storage", onStoreChange);
-  window.addEventListener(preferencesUpdatedEvent, onStoreChange);
-  window.addEventListener(focusActivityUpdatedEvent, onStoreChange);
-
-  return () => {
-    window.removeEventListener("storage", onStoreChange);
-    window.removeEventListener(preferencesUpdatedEvent, onStoreChange);
-    window.removeEventListener(focusActivityUpdatedEvent, onStoreChange);
-  };
-}
-
-function getRecentDates(days: number) {
-  const dates: string[] = [];
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-
-  for (let index = days - 1; index >= 0; index--) {
-    const date = new Date(today);
-    date.setDate(today.getDate() - index);
-    dates.push(formatLocalDateKey(date));
-  }
-
-  return dates;
-}
 
 function formatHours(minutes: number) {
   const hours = Math.floor(minutes / 60);
@@ -99,21 +30,31 @@ function formatHours(minutes: number) {
 
 export default function FocusInsightsPage() {
   const [activityRange, setActivityRange] = useState<ActivityRange>("weekly");
-  const { preferences, activityData } = useSyncExternalStore(
-    subscribeToInsights,
-    readInsightsSnapshot,
-    () => emptySnapshot
+  const preferences = useSyncExternalStore(
+    subscribeToStoredPreferences,
+    readStoredPreferences,
+    getServerStoredPreferencesSnapshot
+  );
+  const activityData = useSyncExternalStore(
+    subscribeToFocusActivity,
+    getFocusActivitySnapshot,
+    getServerFocusActivitySnapshot
+  );
+  const todayKey = useSyncExternalStore(
+    subscribeToLocalDateKey,
+    getLocalDateKeySnapshot,
+    getServerLocalDateKeySnapshot
   );
 
-  const recentDates = getRecentDates(7);
+  const recentDates = getRecentDateKeys(7, todayKey);
   const recentMinutes = recentDates.map((date) => activityData[date] || 0);
   const chartDays = activityRange === "weekly" ? 7 : 30;
-  const chartDates = getRecentDates(chartDays);
+  const chartDates = getRecentDateKeys(chartDays, todayKey);
   const chartMinutes = chartDates.map((date) => activityData[date] || 0);
   const chartMaxMinutes = Math.max(...chartMinutes, 1);
   const weekTotal = recentMinutes.reduce((total, minutes) => total + minutes, 0);
   const activeDays = recentMinutes.filter((minutes) => minutes > 0).length;
-  const averageMinutes = Math.round(weekTotal / recentDates.length);
+  const averageMinutes = recentDates.length > 0 ? Math.round(weekTotal / recentDates.length) : 0;
   const bestEntry = Object.entries(activityData).reduce(
     (best, [date, minutes]) => (minutes > best.minutes ? { date, minutes } : best),
     { date: "", minutes: 0 }
@@ -134,7 +75,12 @@ export default function FocusInsightsPage() {
       </main>
     );
   }
-  const totalFocusTime = preferences.totalFocusTime ?? 0;
+  const totalFocusTime =
+    typeof preferences.totalFocusTime === "number" &&
+    Number.isFinite(preferences.totalFocusTime) &&
+    preferences.totalFocusTime > 0
+      ? Math.floor(preferences.totalFocusTime)
+      : 0;
   const totalFocusHours = Math.floor(totalFocusTime / 60);
   const totalFocusMinutes = totalFocusTime % 60;
   return (
@@ -215,7 +161,9 @@ export default function FocusInsightsPage() {
           <div className="mt-6 overflow-x-auto pb-2">
             <div
               className="grid min-w-full gap-3"
-              style={{ gridTemplateColumns: `repeat(${chartDates.length}, minmax(2.25rem, 1fr))` }}
+              style={{
+                gridTemplateColumns: `repeat(${Math.max(chartDates.length, 1)}, minmax(2.25rem, 1fr))`,
+              }}
             >
               {chartDates.map((date, index) => {
                 const minutes = chartMinutes[index];

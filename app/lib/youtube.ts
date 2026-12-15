@@ -1,3 +1,59 @@
+const YOUTUBE_VIDEO_ID_REGEX = /^[a-zA-Z0-9_-]{11}$/;
+const YOUTUBE_HOSTS = new Set([
+  "youtube.com",
+  "www.youtube.com",
+  "m.youtube.com",
+  "music.youtube.com",
+  "youtu.be",
+  "www.youtu.be",
+]);
+
+export function extractYoutubeVideoId(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed || /\s/.test(trimmed)) {
+    return null;
+  }
+
+  const candidateUrl = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : /^(?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be)\//i.test(trimmed)
+      ? `https://${trimmed}`
+      : null;
+
+  if (!candidateUrl) {
+    return null;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(candidateUrl);
+  } catch {
+    return null;
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (!YOUTUBE_HOSTS.has(host)) {
+    return null;
+  }
+
+  let rawId: string | null = null;
+  if (host === "youtu.be" || host === "www.youtu.be") {
+    rawId = parsed.pathname.split("/").filter(Boolean)[0] ?? null;
+  } else if (parsed.pathname === "/watch") {
+    rawId = parsed.searchParams.get("v");
+  } else {
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    if (
+      segments.length >= 2 &&
+      (segments[0] === "embed" || segments[0] === "shorts" || segments[0] === "live")
+    ) {
+      rawId = segments[1] ?? null;
+    }
+  }
+
+  return rawId && YOUTUBE_VIDEO_ID_REGEX.test(rawId) ? rawId : null;
+}
+
 const NAMED_HTML_ENTITIES = new Map<string, string>([
   ["amp", "&"],
   ["apos", "'"],

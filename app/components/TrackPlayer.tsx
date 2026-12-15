@@ -13,9 +13,14 @@ import {
 interface TrackPlayerProps {
   track: Track;
   onNext: () => void;
+  nextLabel?: string;
 }
 
-export default function TrackPlayer({ track, onNext }: TrackPlayerProps) {
+export default function TrackPlayer({
+  track,
+  onNext,
+  nextLabel = "Shuffle",
+}: TrackPlayerProps) {
 
   const [showInsights, setShowInsights] = useState(false);
   const { setIsPlaying, setCurrentTrack, isPlaying, currentTrack } = useMusic();
@@ -73,7 +78,7 @@ export default function TrackPlayer({ track, onNext }: TrackPlayerProps) {
           onClick={onNext}
           className="rounded-lg bg-blue-600 px-4 py-2 font-semibold text-white hover:bg-blue-700 transition"
         >
-          Shuffle
+          {nextLabel}
         </button>
         <button
           onClick={handleToggleLike}

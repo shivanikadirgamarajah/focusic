@@ -184,4 +184,54 @@ describe("GET /api/youtube/search", () => {
       ],
     });
   });
+
+  it("looks up a direct YouTube video URL via the videos endpoint instead of keyword search", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: "jfKfPfyJRdk",
+              snippet: {
+                title: "lofi hip hop radio &#x1F4DA;",
+                channelTitle: "Lofi Girl",
+                liveBroadcastContent: "live",
+                thumbnails: { medium: { url: "https://example.com/lofi.jpg" } },
+              },
+              contentDetails: { duration: "P0D" },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await GET(
+      new Request(
+        "http://localhost/api/youtube/search?q=" +
+          encodeURIComponent("https://youtu.be/jfKfPfyJRdk?si=test")
+      )
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const requestedUrl = String(fetchMock.mock.calls[0]?.[0]);
+    expect(requestedUrl).toContain("https://www.googleapis.com/youtube/v3/videos");
+    expect(requestedUrl).toContain("id=jfKfPfyJRdk");
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({
+      nextPageToken: null,
+      videos: [
+        {
+          videoId: "jfKfPfyJRdk",
+          title: "lofi hip hop radio 📚",
+          channel: "Lofi Girl",
+          thumbnail: "https://example.com/lofi.jpg",
+          duration: "LIVE",
+        },
+      ],
+    });
+  });
 });

@@ -415,6 +415,25 @@ export interface PlayerStateReader {
   getPlayerState?: () => number;
 }
 
+export interface YouTubePlaybackControllerPlayer extends PlayerStateReader {
+  loadVideoById: (videoId: string) => void;
+  cueVideoById?: (videoId: string) => void;
+  playVideo?: () => void;
+  pauseVideo?: () => void;
+  stopVideo?: () => void;
+}
+
+export function getReadyPlayer<T>(
+  player: T | null | undefined,
+  isPlayerReady: boolean
+): T | null {
+  if (!isPlayerReady || !player) {
+    return null;
+  }
+
+  return player;
+}
+
 export function readPlayerState(
   player: PlayerStateReader | null | undefined
 ): number | null {
@@ -428,6 +447,141 @@ export function readPlayerState(
   } catch {
     return null;
   }
+}
+
+export type TrackSyncResult =
+  | "not-ready"
+  | "stopped"
+  | "blocked"
+  | "loaded"
+  | "cued";
+
+export interface SyncTrackOptions {
+  player: YouTubePlaybackControllerPlayer | null | undefined;
+  isPlayerReady: boolean;
+  videoId: string | null | undefined;
+  isPlaying: boolean;
+  blockedVideoIds: ReadonlySet<string>;
+  playbackSync: Pick<
+    PlaybackStateSyncController,
+    "markPlaybackTransition" | "markPlaybackStopped"
+  >;
+  onBlockedTrack: (videoId: string) => void;
+  stopWhenEmpty?: boolean;
+}
+
+export function syncTrackToPlayer({
+  player,
+  isPlayerReady,
+  videoId,
+  isPlaying,
+  blockedVideoIds,
+  playbackSync,
+  onBlockedTrack,
+  stopWhenEmpty = true,
+}: SyncTrackOptions): TrackSyncResult {
+  const readyPlayer = getReadyPlayer(player, isPlayerReady);
+  if (!readyPlayer) {
+    return "not-ready";
+  }
+
+  if (!videoId) {
+    playbackSync.markPlaybackStopped();
+    if (stopWhenEmpty) {
+      readyPlayer.stopVideo?.();
+    }
+    return "stopped";
+  }
+
+  if (blockedVideoIds.has(videoId)) {
+    onBlockedTrack(videoId);
+    return "blocked";
+  }
+
+  if (isPlaying) {
+    playbackSync.markPlaybackTransition();
+    readyPlayer.loadVideoById(videoId);
+    return "loaded";
+  }
+
+  playbackSync.markPlaybackStopped();
+  readyPlayer.cueVideoById?.(videoId);
+  return "cued";
+}
+
+export type PlaybackSyncResult =
+  | "not-ready"
+  | "no-track"
+  | "blocked"
+  | "already-playing"
+  | "played"
+  | "already-paused"
+  | "paused";
+
+export interface SyncPlayStateOptions {
+  player: YouTubePlaybackControllerPlayer | null | undefined;
+  isPlayerReady: boolean;
+  activeVideoId: string | null | undefined;
+  isPlaying: boolean;
+  blockedVideoIds: ReadonlySet<string>;
+  canSkipBlocked?: boolean;
+  youtubeStates?: YouTubePlayerStates;
+  playbackSync: Pick<
+    PlaybackStateSyncController,
+    "markPlaybackTransition" | "markPlaybackStopped"
+  >;
+  onBlockedTrack: (videoId: string) => void;
+}
+
+export function syncPlayStateToPlayer({
+  player,
+  isPlayerReady,
+  activeVideoId,
+  isPlaying,
+  blockedVideoIds,
+  canSkipBlocked = true,
+  youtubeStates,
+  playbackSync,
+  onBlockedTrack,
+}: SyncPlayStateOptions): PlaybackSyncResult {
+  const readyPlayer = getReadyPlayer(player, isPlayerReady);
+  if (!readyPlayer) {
+    return "not-ready";
+  }
+
+  if (!activeVideoId) {
+    playbackSync.markPlaybackStopped();
+    return "no-track";
+  }
+
+  if (isPlaying && blockedVideoIds.has(activeVideoId)) {
+    if (canSkipBlocked) {
+      onBlockedTrack(activeVideoId);
+    }
+    return "blocked";
+  }
+
+  const playerState = readPlayerState(readyPlayer);
+
+  if (isPlaying) {
+    if (youtubeStates && playerState === youtubeStates.PLAYING) {
+      return "already-playing";
+    }
+    playbackSync.markPlaybackTransition();
+    readyPlayer.playVideo?.();
+    return "played";
+  }
+
+  playbackSync.markPlaybackStopped();
+  if (
+    youtubeStates &&
+    (playerState === youtubeStates.PAUSED ||
+      playerState === youtubeStates.ENDED)
+  ) {
+    return "already-paused";
+  }
+  readyPlayer.pauseVideo?.();
+  return "paused";
 }
 
 export interface PlaybackStateSyncOptions {

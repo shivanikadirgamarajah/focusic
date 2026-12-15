@@ -1,3 +1,5 @@
+import type { UserPreferences } from "./onboarding";
+
 export type TimerSessionType = "work" | "break";
 
 export interface TimerDurations {
@@ -138,4 +140,106 @@ export function getNextSessionState(
     sessionType,
     timerSeconds: getSessionDurationSeconds(sessionType, durations),
   };
+}
+
+export interface QuickSettingsDurations {
+  focusLength: number;
+  breakLength: number;
+}
+
+export function mergeQuickSettingsPreferences(
+  preferences: UserPreferences | null,
+  rawStoredPreferences: string | null,
+  durations: QuickSettingsDurations
+): UserPreferences {
+  const defaultPreferences: UserPreferences = {
+    name: "",
+    workType: "",
+    focusLength: DEFAULT_FOCUS_MINUTES,
+    breakLength: DEFAULT_BREAK_MINUTES,
+    totalFocusTime: 0,
+    completed: false,
+  };
+
+  let storedObject: Record<string, unknown> | null = null;
+  if (rawStoredPreferences) {
+    try {
+      const parsed = JSON.parse(rawStoredPreferences);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        storedObject = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Ignore malformed stored preferences and fall back to defaults/prop
+    }
+  }
+
+  const merged = {
+    ...defaultPreferences,
+    ...(preferences ?? {}),
+    ...(storedObject ?? {}),
+  };
+
+  const focusLength =
+    typeof durations.focusLength === "number" &&
+    Number.isFinite(durations.focusLength) &&
+    durations.focusLength > 0
+      ? durations.focusLength
+      : DEFAULT_FOCUS_MINUTES;
+
+  const breakLength =
+    typeof durations.breakLength === "number" &&
+    Number.isFinite(durations.breakLength) &&
+    durations.breakLength > 0
+      ? durations.breakLength
+      : DEFAULT_BREAK_MINUTES;
+
+  return {
+    ...merged,
+    name: typeof merged.name === "string" ? merged.name : "",
+    workType: typeof merged.workType === "string" ? merged.workType : "",
+    totalFocusTime:
+      typeof merged.totalFocusTime === "number" && Number.isFinite(merged.totalFocusTime)
+        ? merged.totalFocusTime
+        : 0,
+    completed: typeof merged.completed === "boolean" ? merged.completed : false,
+    focusLength,
+    breakLength,
+  };
+}
+
+export function saveQuickSettingsPreferences(
+  preferences: UserPreferences | null,
+  durations: QuickSettingsDurations
+): UserPreferences {
+  let rawStoredPreferences: string | null = null;
+
+  if (typeof window !== "undefined") {
+    try {
+      rawStoredPreferences = window.localStorage.getItem("userPreferences");
+    } catch (error) {
+      console.error("Error reading user preferences:", error);
+    }
+  }
+
+  const updated = mergeQuickSettingsPreferences(
+    preferences,
+    rawStoredPreferences,
+    durations
+  );
+
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem("userPreferences", JSON.stringify(updated));
+    } catch (error) {
+      console.error("Error saving user preferences:", error);
+    }
+
+    try {
+      window.dispatchEvent(new Event(USER_PREFERENCES_UPDATED_EVENT));
+    } catch (error) {
+      console.error("Error dispatching user preferences update:", error);
+    }
+  }
+
+  return updated;
 }

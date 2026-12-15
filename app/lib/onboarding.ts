@@ -1,3 +1,7 @@
+import { USER_PREFERENCES_UPDATED_EVENT } from "./timer";
+
+export const USER_PREFERENCES_STORAGE_KEY = "userPreferences";
+
 export interface UserPreferences {
   name: string;
   workType: string;
@@ -123,4 +127,92 @@ export function parseStoredUserPreferences(
   }
 
   return null;
+}
+
+let cachedPreferencesJson: string | null = null;
+let cachedPreferences: UserPreferences | null = null;
+
+export function readStoredPreferences(): UserPreferences | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+
+  let saved: string | null;
+  try {
+    saved = window.localStorage.getItem(USER_PREFERENCES_STORAGE_KEY);
+  } catch {
+    cachedPreferencesJson = null;
+    cachedPreferences = null;
+    return null;
+  }
+
+  if (!saved) {
+    cachedPreferencesJson = null;
+    cachedPreferences = null;
+    return null;
+  }
+
+  if (saved === cachedPreferencesJson) {
+    return cachedPreferences;
+  }
+
+  cachedPreferencesJson = saved;
+  cachedPreferences = parseStoredUserPreferences(saved);
+  return cachedPreferences;
+}
+
+export function getServerStoredPreferencesSnapshot(): null {
+  return null;
+}
+
+export function notifyPreferencesUpdated(): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+
+  window.dispatchEvent(new Event(USER_PREFERENCES_UPDATED_EVENT));
+}
+
+export function subscribeToStoredPreferences(
+  onStoreChange: () => void
+): () => void {
+  if (typeof window === "undefined") {
+    return () => {};
+  }
+
+  const handleStorage = (event: Event) => {
+    const key = "key" in event ? (event as StorageEvent).key : null;
+    if (key == null || key === USER_PREFERENCES_STORAGE_KEY) {
+      onStoreChange();
+    }
+  };
+
+  window.addEventListener("storage", handleStorage);
+  window.addEventListener(USER_PREFERENCES_UPDATED_EVENT, onStoreChange);
+
+  return () => {
+    window.removeEventListener("storage", handleStorage);
+    window.removeEventListener(USER_PREFERENCES_UPDATED_EVENT, onStoreChange);
+  };
+}
+
+export function clearInvalidStoredPreferences(): boolean {
+  if (typeof window === "undefined") {
+    return false;
+  }
+
+  try {
+    const saved = window.localStorage.getItem(USER_PREFERENCES_STORAGE_KEY);
+    if (!saved || parseStoredUserPreferences(saved) !== null) {
+      return false;
+    }
+
+    window.localStorage.removeItem(USER_PREFERENCES_STORAGE_KEY);
+    cachedPreferencesJson = null;
+    cachedPreferences = null;
+    notifyPreferencesUpdated();
+    return true;
+  } catch {
+    return false;
+  }
 }

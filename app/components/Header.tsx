@@ -2,15 +2,15 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useState } from "react";
-import type { MouseEvent } from "react";
 
 export default function Header() {
   const pathname = usePathname();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const getLinkClass = (href: string) => {
+    const isActive = pathname === href || (href !== "/" && pathname.startsWith(`${href}/`));
     return `font-semibold transition ${
-      pathname === href
+      isActive
         ? "text-blue-400"
         : "text-gray-300 hover:text-white"
     }`;
@@ -18,14 +18,6 @@ export default function Header() {
 
   const handleLinkClick = () => {
     setMobileMenuOpen(false);
-  };
-
-  const handleHomeClick = (event: MouseEvent<HTMLAnchorElement>) => {
-    setMobileMenuOpen(false);
-    if (pathname === "/") {
-      event.preventDefault();
-      window.location.reload();
-    }
   };
 
   return (
@@ -43,7 +35,7 @@ export default function Header() {
 
         {/* Desktop Navigation */}
         <nav className="hidden md:flex items-center gap-8 text-sm sm:text-base">
-          <Link href="/" className={getLinkClass("/")} onClick={handleHomeClick}>
+          <Link href="/" className={getLinkClass("/")} onClick={handleLinkClick}>
             Home
           </Link>
           <Link href="/explore" className={getLinkClass("/explore")} >
@@ -101,7 +93,7 @@ export default function Header() {
             <Link
               href="/"
               className={`block px-3 py-2 rounded-lg text-sm font-semibold transition ${getLinkClass("/")}`}
-              onClick={handleHomeClick}
+              onClick={handleLinkClick}
             >
               Home
             </Link>

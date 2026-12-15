@@ -1,5 +1,9 @@
 import { NextResponse } from "next/server";
-import { decodeHtmlEntities, formatYoutubeDuration } from "../../../lib/youtube";
+import {
+  decodeHtmlEntities,
+  extractYoutubeVideoId,
+  formatYoutubeDuration,
+} from "../../../lib/youtube";
 
 type YoutubeSearchItem = {
   id: {
@@ -24,6 +28,19 @@ type YoutubeSearchApiResponse = {
 
 type YoutubeVideoDetailsItem = {
   id: string;
+  snippet?: {
+    title?: string;
+    channelTitle?: string;
+    liveBroadcastContent?: string;
+    thumbnails?: {
+      medium?: {
+        url?: string;
+      };
+      default?: {
+        url?: string;
+      };
+    };
+  };
   contentDetails?: {
     duration?: string;
   };
@@ -48,6 +65,64 @@ export async function GET(req: Request) {
     }
 
     console.log("Searching YouTube for:", q);
+
+    const directVideoId = !pageToken ? extractYoutubeVideoId(q) : null;
+    if (directVideoId) {
+      const directUrl = new URL("https://www.googleapis.com/youtube/v3/videos");
+      directUrl.searchParams.set("part", "snippet,contentDetails");
+      directUrl.searchParams.set("id", directVideoId);
+      directUrl.searchParams.set("key", process.env.YOUTUBE_API_KEY);
+
+      const directResponse = await fetch(directUrl);
+      if (!directResponse.ok) {
+        const errorData = await directResponse.text();
+        let errorDetails = errorData;
+        try {
+          const parsed = JSON.parse(errorData);
+          errorDetails = parsed.error?.message || JSON.stringify(parsed);
+        } catch {
+          // Keep errorData as-is if not JSON
+        }
+
+        return NextResponse.json(
+          {
+            error: "Failed to fetch YouTube videos",
+            details: errorDetails,
+            status: directResponse.status,
+            type:
+              directResponse.status === 403
+                ? "invalid_api_key"
+                : directResponse.status === 401
+                  ? "auth_error"
+                  : directResponse.status === 429
+                    ? "quota_exceeded"
+                    : "unknown",
+          },
+          { status: 500 }
+        );
+      }
+
+      const directData = (await directResponse.json()) as YoutubeVideosApiResponse;
+      const directVideos = (directData.items ?? [])
+        .filter((item) => Boolean(item.id && item.snippet?.title))
+        .map((item) => ({
+          videoId: item.id,
+          title: decodeHtmlEntities(item.snippet?.title ?? ""),
+          channel: decodeHtmlEntities(item.snippet?.channelTitle ?? ""),
+          thumbnail:
+            item.snippet?.thumbnails?.medium?.url ??
+            item.snippet?.thumbnails?.default?.url,
+          duration: formatYoutubeDuration(
+            item.contentDetails?.duration,
+            item.snippet?.liveBroadcastContent
+          ),
+        }));
+
+      return NextResponse.json({
+        videos: directVideos,
+        nextPageToken: null,
+      });
+    }
 
     const youtubeUrl = new URL("https://www.googleapis.com/youtube/v3/search");
 
@@ -102,8 +177,19 @@ export async function GET(req: Request) {
       });
     }
 
+    const validItems = data.items.filter(
+      (item) => Boolean(item.id?.videoId && item.snippet)
+    );
+
+    if (validItems.length === 0) {
+      return NextResponse.json({
+        videos: [],
+        nextPageToken: data.nextPageToken || null,
+      });
+    }
+
     // Extract video IDs for the second API call to get durations
-    const videoIds = data.items.map((item) => item.id.videoId).join(",");
+    const videoIds = validItems.map((item) => item.id.videoId).join(",");
 
     // Fetch video durations
     const videosUrl = new URL("https://www.googleapis.com/youtube/v3/videos");
@@ -126,11 +212,11 @@ export async function GET(req: Request) {
       });
     }
 
-    const videos = data.items.map((item) => ({
+    const videos = validItems.map((item) => ({
       videoId: item.id.videoId,
       title: decodeHtmlEntities(item.snippet.title),
       channel: decodeHtmlEntities(item.snippet.channelTitle),
-      thumbnail: item.snippet.thumbnails.medium?.url,
+      thumbnail: item.snippet.thumbnails?.medium?.url,
       duration: formatYoutubeDuration(
         rawDurationMap.get(item.id.videoId),
         item.snippet.liveBroadcastContent

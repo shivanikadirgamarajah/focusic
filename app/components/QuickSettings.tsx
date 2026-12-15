@@ -2,7 +2,11 @@
 
 import { useState } from "react";
 import { UserPreferences } from "./Onboarding";
-import { USER_PREFERENCES_UPDATED_EVENT } from "@/app/lib/timer";
+import {
+  DEFAULT_BREAK_MINUTES,
+  DEFAULT_FOCUS_MINUTES,
+  saveQuickSettingsPreferences,
+} from "@/app/lib/timer";
 
 interface QuickSettingsProps {
   preferences: UserPreferences | null;
@@ -11,34 +15,24 @@ interface QuickSettingsProps {
 }
 
 export default function QuickSettings({ preferences, onSave, onClose }: QuickSettingsProps) {
-  const [focusLength, setFocusLength] = useState(preferences?.focusLength || 25);
-  const [breakLength, setBreakLength] = useState(preferences?.breakLength || 5);
+  const [focusLength, setFocusLength] = useState(
+    preferences?.focusLength && preferences.focusLength > 0
+      ? preferences.focusLength
+      : DEFAULT_FOCUS_MINUTES
+  );
+  const [breakLength, setBreakLength] = useState(
+    preferences?.breakLength && preferences.breakLength > 0
+      ? preferences.breakLength
+      : DEFAULT_BREAK_MINUTES
+  );
 
   function handleSave() {
-    if (preferences) {
-      let latestPreferences = preferences;
-      try {
-        const saved = localStorage.getItem("userPreferences");
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            latestPreferences = { ...preferences, ...parsed };
-          }
-        }
-      } catch {
-        // Keep current preferences prop if localStorage cannot be parsed
-      }
-
-      const updated = {
-        ...latestPreferences,
-        focusLength,
-        breakLength,
-      };
-      localStorage.setItem("userPreferences", JSON.stringify(updated));
-      window.dispatchEvent(new Event(USER_PREFERENCES_UPDATED_EVENT));
-      onSave(updated);
-      onClose();
-    }
+    const updated = saveQuickSettingsPreferences(preferences, {
+      focusLength,
+      breakLength,
+    });
+    onSave(updated);
+    onClose();
   }
 
   return (
@@ -85,12 +79,14 @@ export default function QuickSettings({ preferences, onSave, onClose }: QuickSet
         {/* Buttons */}
         <div className="flex gap-3">
           <button
+            type="button"
             onClick={onClose}
             className="flex-1 rounded-lg bg-gray-700 hover:bg-gray-600 px-4 py-2 font-semibold text-white transition"
           >
             Cancel
           </button>
           <button
+            type="button"
             onClick={handleSave}
             className="flex-1 rounded-lg bg-blue-600 hover:bg-blue-700 px-4 py-2 font-semibold text-white transition"
           >

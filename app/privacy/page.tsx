@@ -223,7 +223,7 @@ const sections = [
                     <dt>Application</dt><dd>Focusic</dd>
                     <dt>Website</dt><dd><a href="https://focusic.vercel.app" target="_blank" rel="noreferrer">https://focusic.vercel.app</a></dd>
                     <dt>GitHub</dt><dd><a href="https://github.com/shivanikadirgamarajah/focusic" target="_blank" rel="noreferrer">https://github.com/shivanikadirgamarajah/focusic</a></dd>
-                    <dt>Email</dt><dd>[shivanikadirgamarajah@gmail.com]</dd>
+                    <dt>Email</dt><dd><a href="mailto:shivanikadirgamarajah@gmail.com">shivanikadirgamarajah@gmail.com</a></dd>
                 </dl>
             </>
         ),

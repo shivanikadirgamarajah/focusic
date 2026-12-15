@@ -10,21 +10,16 @@ import { useMusic } from "@/app/context/MusicContext";
 import { createFallbackTracks, FallbackVideo, Track } from "@/app/types";
 import {
   createTrackFeedRequestController,
+  fetchYoutubeSearchPage,
   isAbortError,
   mergeUniqueTracks,
+  type StartLoadMoreOptions,
   type TrackFeedRequestController,
   type TrackRequestHandle,
 } from "@/app/lib/trackRequests";
 import { decodeThemeParam, resolveExploreTheme } from "@/app/lib/exploreThemes";
 
 type YoutubeVideo = FallbackVideo;
-
-type YoutubeSearchResponse = {
-  videos?: YoutubeVideo[];
-  nextPageToken?: string | null;
-  error?: string;
-  details?: string;
-};
 
 export default function ThemePage() {
   const params = useParams();
@@ -33,19 +28,22 @@ export default function ThemePage() {
   const { tracks, currentTrack, setTracks, setCurrentTrack, setIsPlaying } = useMusic();
   const [isLoading, setIsLoading] = useState(true);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [pagination, setPagination] = useState<{
     theme: string | null;
     nextPageToken: string | null;
   }>({ theme: null, nextPageToken: null });
   const [error, setError] = useState<string | null>(null);
+  const [loadedThemeKey, setLoadedThemeKey] = useState<string | null>(null);
   const loadMoreSentinelRef = useRef<HTMLElement>(null);
-  const loadMoreHandlerRef = useRef<() => Promise<void>>(async () => {});
+  const loadMoreHandlerRef = useRef<(options?: StartLoadMoreOptions) => Promise<void>>(async () => {});
   const tracksRef = useRef(tracks);
   const currentTrackRef = useRef(currentTrack);
   const requestControllerRef = useRef<TrackFeedRequestController | null>(null);
 
   const nextPageToken =
     pagination.theme === resolvedTheme.key ? pagination.nextPageToken : null;
+  const hasLoadedThemeTracks = loadedThemeKey === resolvedTheme.key;
 
   useEffect(() => {
     tracksRef.current = tracks;
@@ -65,41 +63,6 @@ export default function ThemePage() {
   const getTimestamp = () => {
     return Date.now();
   };
-
-  async function fetchThemeVideos(
-    query: string,
-    pageToken?: string | null,
-    signal?: AbortSignal
-  ) {
-    const params = new URLSearchParams({ q: query });
-    if (pageToken) {
-      params.set("pageToken", pageToken);
-    }
-
-    const searchRes = await fetch(`/api/youtube/search?${params.toString()}`, {
-      signal,
-    });
-
-    if (!searchRes.ok) {
-      let errorDetails = "";
-      try {
-        const errorData = (await searchRes.json()) as YoutubeSearchResponse;
-        errorDetails = errorData.details || errorData.error || JSON.stringify(errorData);
-      } catch {
-        errorDetails = await searchRes.text();
-      }
-
-      console.error(`Search API error (${searchRes.status}):`, errorDetails);
-      throw new Error(`Search API failed: ${searchRes.status} - ${errorDetails || searchRes.statusText}`);
-    }
-
-    const data = (await searchRes.json()) as YoutubeSearchResponse;
-
-    return {
-      videos: Array.isArray(data.videos) ? data.videos : [],
-      nextPageToken: data.nextPageToken || null,
-    };
-  }
 
   async function classifyOrFallback(
     videos: YoutubeVideo[],
@@ -128,6 +91,9 @@ export default function ThemePage() {
       }
 
       const classified = JSON.parse(classifyData.result) as Track[];
+      if (!Array.isArray(classified) || classified.length === 0) {
+        throw new Error("Classify API returned no tracks");
+      }
       const timestamp = getTimestamp();
       const durationMap: Record<string, string> = {};
       videos.forEach((video) => {
@@ -175,14 +141,17 @@ export default function ThemePage() {
 
     setIsLoading(true);
     setIsLoadingMore(false);
+    setLoadMoreError(null);
     setError(null);
     setPagination({ theme: requestedTheme, nextPageToken: null });
 
     try {
-      const { videos, nextPageToken: newNextPageToken } = await fetchThemeVideos(
+      const { videos, nextPageToken: newNextPageToken } = await fetchYoutubeSearchPage(
         query,
-        null,
-        request.signal
+        {
+          pageToken: null,
+          signal: request.signal,
+        }
       );
       if (!request.isCurrent()) return;
 
@@ -217,6 +186,8 @@ export default function ThemePage() {
           setIsPlaying(true);
         }
       }
+
+      setLoadedThemeKey(requestedTheme);
 
       if (usedFallback) {
         setError("AI classification unavailable, showing search results");
@@ -255,24 +226,28 @@ export default function ThemePage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resolvedTheme.key, resolvedTheme.query, resolvedTheme.title]);
 
-  async function handleLoadMore() {
+  async function handleLoadMore(options?: StartLoadMoreOptions) {
     if (!nextPageToken) return;
 
-    const request = getRequestController().startLoadMore();
+    const request = getRequestController().startLoadMore(options);
     if (!request) return;
 
     const activeThemeKey = resolvedTheme.key;
     const activeThemeQuery = resolvedTheme.query;
     const activeThemeMood = resolvedTheme.title;
     const pageToken = nextPageToken;
+    let failed = false;
     setIsLoadingMore(true);
+    setLoadMoreError(null);
     setError(null);
 
     try {
-      const { videos, nextPageToken: newNextPageToken } = await fetchThemeVideos(
+      const { videos, nextPageToken: newNextPageToken } = await fetchYoutubeSearchPage(
         activeThemeQuery,
-        pageToken,
-        request.signal
+        {
+          pageToken,
+          signal: request.signal,
+        }
       );
       if (!request.isCurrent()) return;
 
@@ -299,10 +274,13 @@ export default function ThemePage() {
       if (!request.isCurrent() || isAbortError(error)) {
         return;
       }
+      failed = true;
       console.error("Error loading more tracks:", error);
-      setError(error instanceof Error ? error.message : "Unable to load more tracks");
+      const message = error instanceof Error ? error.message : "Unable to load more tracks";
+      setLoadMoreError(message);
+      setError(message);
     } finally {
-      if (request.finish()) {
+      if (request.finish({ failed })) {
         setIsLoadingMore(false);
       }
     }
@@ -314,7 +292,7 @@ export default function ThemePage() {
 
   useEffect(() => {
     const sentinel = loadMoreSentinelRef.current;
-    if (!sentinel || !nextPageToken) return;
+    if (!sentinel || !nextPageToken || loadMoreError) return;
 
     const observer = new IntersectionObserver(([entry]) => {
       if (entry?.isIntersecting && !isLoadingMore) {
@@ -324,7 +302,7 @@ export default function ThemePage() {
 
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [nextPageToken, isLoadingMore, tracks.length]);
+  }, [nextPageToken, isLoadingMore, loadMoreError, tracks.length]);
 
   function handlePlayNext() {
     if (!currentTrack || tracks.length === 0) return;
@@ -363,8 +341,8 @@ export default function ThemePage() {
               </Link>
             </div>
 
-            {currentTrack && (
-              <TrackPlayer track={currentTrack} onNext={handlePlayNext} />
+            {hasLoadedThemeTracks && currentTrack && (
+              <TrackPlayer track={currentTrack} onNext={handlePlayNext} nextLabel="Next" />
             )}
 
             {error && (
@@ -373,14 +351,14 @@ export default function ThemePage() {
               </div>
             )}
 
-            {!isLoading && tracks.length === 0 && !error && (
+            {!isLoading && (!hasLoadedThemeTracks || tracks.length === 0) && !error && (
               <div className="text-center py-12">
                 <p className="text-gray-400">No tracks found for this theme</p>
               </div>
             )}
           </div>
 
-          {tracks.length > 0 && (
+          {hasLoadedThemeTracks && tracks.length > 0 && (
             <>
               <TrackList
                 tracks={tracks}
@@ -389,7 +367,7 @@ export default function ThemePage() {
               />
               {nextPageToken && (
                 <section ref={loadMoreSentinelRef} className="w-full bg-black px-8 pb-12">
-                  <div className="mx-auto flex max-w-3xl justify-center">
+                  <div className="mx-auto flex max-w-3xl flex-col items-center gap-3">
                     {isLoadingMore && (
                       <button
                         type="button"
@@ -399,6 +377,20 @@ export default function ThemePage() {
                       >
                         Loading more...
                       </button>
+                    )}
+                    {!isLoadingMore && loadMoreError && (
+                      <>
+                        <p role="alert" className="text-sm text-amber-200">
+                          {loadMoreError}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => void handleLoadMore({ manual: true })}
+                          className="rounded-lg bg-white px-6 py-3 font-semibold text-black hover:bg-gray-200 transition"
+                        >
+                          Retry loading more
+                        </button>
+                      </>
                     )}
                   </div>
                 </section>

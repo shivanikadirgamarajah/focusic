@@ -3,7 +3,16 @@ import { NextResponse } from "next/server";
 
 export async function POST(req: Request) {
   try {
-    const { tracks, mood } = await req.json();
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON request body" }, { status: 400 });
+    }
+
+    const { tracks, mood } = typeof body === "object" && body !== null
+      ? body as { tracks?: unknown; mood?: unknown }
+      : {};
 
     if (!tracks || !Array.isArray(tracks) || tracks.length === 0) {
       console.error("Invalid tracks input:", tracks);
@@ -98,13 +107,96 @@ Format:
       if (
         typeof parsed !== "object" ||
         parsed === null ||
-        !Array.isArray((parsed as { tracks?: unknown }).tracks)
+        !Array.isArray((parsed as { tracks?: unknown }).tracks) ||
+        (parsed as { tracks: unknown[] }).tracks.length === 0
       ) {
-        throw new Error('AI JSON did not contain a "tracks" array');
+        throw new Error('AI JSON did not contain a non-empty "tracks" array');
+      }
+
+      const inputByVideoId = new Map<string, Record<string, unknown>>();
+      for (const item of tracks) {
+        if (item && typeof item === "object" && !Array.isArray(item)) {
+          const candidate = item as Record<string, unknown>;
+          if (typeof candidate.videoId === "string" && candidate.videoId.trim()) {
+            inputByVideoId.set(candidate.videoId, candidate);
+          }
+        }
+      }
+
+      const validatedTracks = (parsed as { tracks: unknown[] }).tracks
+        .filter(
+          (item): item is Record<string, unknown> =>
+            typeof item === "object" && item !== null && !Array.isArray(item)
+        )
+        .map((item) => {
+          const videoId =
+            typeof item.videoId === "string" ? item.videoId.trim() : "";
+          if (!videoId) return null;
+          if (inputByVideoId.size > 0 && !inputByVideoId.has(videoId)) {
+            return null;
+          }
+
+          const original = inputByVideoId.get(videoId);
+          const rawScore =
+            typeof item.focusScore === "number"
+              ? item.focusScore
+              : typeof item.focusScore === "string"
+                ? Number(item.focusScore)
+                : NaN;
+          if (!Number.isFinite(rawScore)) {
+            return null;
+          }
+
+          const title =
+            typeof original?.title === "string"
+              ? original.title
+              : typeof item.title === "string"
+                ? item.title
+                : "";
+          if (!title) return null;
+
+          const thumbnail =
+            typeof original?.thumbnail === "string"
+              ? original.thumbnail
+              : typeof item.thumbnail === "string"
+                ? item.thumbnail
+                : undefined;
+          const channel =
+            typeof original?.channel === "string"
+              ? original.channel
+              : typeof item.channel === "string"
+                ? item.channel
+                : undefined;
+
+          const normalized: Record<string, unknown> = {
+            videoId,
+            title,
+            ...(thumbnail !== undefined ? { thumbnail } : {}),
+            ...(channel !== undefined ? { channel } : {}),
+            genre:
+              typeof item.genre === "string" && item.genre.trim()
+                ? item.genre.trim()
+                : "ambient",
+            focusScore: Math.max(0, Math.min(10, rawScore)),
+            ...(typeof item.reason === "string" && item.reason.trim()
+              ? { reason: item.reason.trim() }
+              : {}),
+            bestFor:
+              typeof item.bestFor === "string" && item.bestFor.trim()
+                ? item.bestFor.trim()
+                : "focus",
+          };
+
+          return normalized;
+        })
+        .filter((item): item is Record<string, unknown> => item !== null);
+
+      if (validatedTracks.length === 0) {
+        throw new Error('AI JSON did not contain any valid classified tracks');
       }
 
       return NextResponse.json({
-        result: JSON.stringify((parsed as { tracks: unknown[] }).tracks),
+        result: JSON.stringify(validatedTracks),
       });
     } catch (parseError) {
       console.error("Invalid JSON from AI:", parseError, {

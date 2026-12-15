@@ -31,8 +31,13 @@ export default function TypedText({
   const [showBlinking, setShowBlinking] = useState(true);
 
   useEffect(() => {
+    if (textArray.length === 0 || stringIndex >= textArray.length) {
+      return;
+    }
+
     const currentString = textArray[stringIndex] || "";
-    let timer: NodeJS.Timeout;
+    const isLastString = stringIndex === textArray.length - 1;
+    let timer: ReturnType<typeof setTimeout> | undefined;
 
     if (!isDeleting && index < currentString.length) {
       // Typing forward
@@ -40,9 +45,9 @@ export default function TypedText({
         setDisplayedText((prev) => prev + currentString[index]);
         setIndex((prev) => prev + 1);
       }, typeSpeed);
-    } else if (!isDeleting && index === currentString.length) {
-      // Finished typing, wait before deleting (if multiple strings)
-      if (textArray.length > 1) {
+    } else if (!isDeleting && index >= currentString.length) {
+      // Finished typing; only delete if another string should follow
+      if (textArray.length > 1 && (loop || !isLastString)) {
         timer = setTimeout(() => {
           setIsDeleting(true);
         }, backDelay);
@@ -54,14 +59,21 @@ export default function TypedText({
       }, backSpeed);
     } else if (isDeleting && displayedText.length === 0) {
       // Move to next string
-      timer = setTimeout(() => {
-        setIsDeleting(false);
-        setIndex(0);
-        setStringIndex((prev) => (loop ? (prev + 1) % textArray.length : prev + 1));
-      }, 0);
+      const nextIndex = loop ? (stringIndex + 1) % textArray.length : stringIndex + 1;
+      if (nextIndex < textArray.length) {
+        timer = setTimeout(() => {
+          setIsDeleting(false);
+          setIndex(0);
+          setStringIndex(nextIndex);
+        }, 0);
+      }
     }
 
-    return () => clearTimeout(timer);
+    return () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    };
   }, [displayedText, index, isDeleting, stringIndex, typeSpeed, backSpeed, backDelay, textArray, loop]);
 
   // Blinking cursor effect

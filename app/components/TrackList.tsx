@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import { filterVisibleFocusTracks, Track } from "@/app/types";
 import { useSyncExternalStore } from "react";
 import {
@@ -38,7 +39,7 @@ export default function TrackList({
     <section className="w-full bg-black py-12">
       
 
-      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-3 2xl:grid-cols-7 gap-4 auto-rows-fr">
+      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-4 auto-rows-fr">
         {visibleTracks.map((track) => (
           <div
             key={track.videoId}
@@ -51,9 +52,12 @@ export default function TrackList({
           >
             <div className="relative bg-gray-800 w-full aspect-video">
               {track.thumbnail ? (
-                <img
+                <Image
                   src={track.thumbnail}
                   alt={track.title}
+                  fill
+                  sizes="(max-width: 640px) 50vw, (max-width: 768px) 33vw, (max-width: 1024px) 25vw, 16vw"
+                  unoptimized
                   className="w-full h-full object-contain bg-gray-800"
                 />
               ) : (

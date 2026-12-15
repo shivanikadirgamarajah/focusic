@@ -1,75 +1,36 @@
 "use client";
 
-import { useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import ActivityCalendar from "@/app/components/ActivityCalendar";
 import {
-  parseStoredUserPreferences,
+  clearInvalidStoredPreferences,
+  getServerStoredPreferencesSnapshot,
+  notifyPreferencesUpdated,
+  readStoredPreferences,
+  subscribeToStoredPreferences,
+  USER_PREFERENCES_STORAGE_KEY,
   type UserPreferences,
 } from "@/app/lib/onboarding";
-import { USER_PREFERENCES_UPDATED_EVENT } from "@/app/lib/timer";
 
-let cachedPreferencesJson: string | null = null;
-let cachedPreferences: UserPreferences | null = null;
 const workTypes = ["Coding", "Studying", "Writing", "Design", "Other"];
-
-function readStoredPreferences(): UserPreferences | null {
-  if (typeof window === "undefined") {
-    return null;
-  }
-
-  const saved = window.localStorage.getItem("userPreferences");
-  if (!saved) {
-    cachedPreferencesJson = null;
-    cachedPreferences = null;
-    return null;
-  }
-
-  if (saved === cachedPreferencesJson) {
-    return cachedPreferences;
-  }
-
-  const parsed = parseStoredUserPreferences(saved);
-  if (parsed) {
-    cachedPreferencesJson = saved;
-    cachedPreferences = parsed;
-    return cachedPreferences;
-  }
-
-  window.localStorage.removeItem("userPreferences");
-  cachedPreferencesJson = null;
-  cachedPreferences = null;
-  return null;
-}
-
-function subscribeToStoredPreferences(onStoreChange: () => void) {
-  if (typeof window === "undefined") {
-    return () => {};
-  }
-
-  window.addEventListener("storage", onStoreChange);
-  window.addEventListener(USER_PREFERENCES_UPDATED_EVENT, onStoreChange);
-
-  return () => {
-    window.removeEventListener("storage", onStoreChange);
-    window.removeEventListener(USER_PREFERENCES_UPDATED_EVENT, onStoreChange);
-  };
-}
-
-function notifyPreferencesUpdated() {
-  window.dispatchEvent(new Event(USER_PREFERENCES_UPDATED_EVENT));
-}
 
 export default function ProfilePage() {
   const preferences = useSyncExternalStore(
     subscribeToStoredPreferences,
     readStoredPreferences,
-    () => null
+    getServerStoredPreferencesSnapshot
   );
   const [name, setName] = useState("");
   const [workType, setWorkType] = useState("");
   const [focusLength, setFocusLength] = useState(25);
   const [breakLength, setBreakLength] = useState(5);
+
+  useEffect(() => {
+    if (preferences === null) {
+      clearInvalidStoredPreferences();
+    }
+  }, [preferences]);
 
   function handleCreateProfile(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -94,13 +55,16 @@ export default function ProfilePage() {
       completed: true,
     };
 
-    window.localStorage.setItem("userPreferences", JSON.stringify(newPreferences));
+    window.localStorage.setItem(
+      USER_PREFERENCES_STORAGE_KEY,
+      JSON.stringify(newPreferences)
+    );
     notifyPreferencesUpdated();
   }
 
   function handleClearAll() {
     if (confirm("Are you sure you want to reset all preferences?")) {
-      window.localStorage.removeItem("userPreferences");
+      window.localStorage.removeItem(USER_PREFERENCES_STORAGE_KEY);
       notifyPreferencesUpdated();
       setName("");
       setWorkType("");
@@ -239,9 +203,6 @@ export default function ProfilePage() {
     );
   }
 
-  const totalFocusTime = preferences.totalFocusTime ?? 0;
-  
-
   return (
     <main className="min-h-screen bg-black px-4 py-10 text-white sm:px-8">
       <div className="mx-auto max-w-6xl space-y-8">
@@ -272,11 +233,7 @@ export default function ProfilePage() {
           </div>
         </section>
 
-        <section className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-          
-
-          
-
+        <section>
           <Link
             href="/focus-insights"
             className="flex w-full min-h-28 items-center justify-center rounded-lg border border-emerald-900/80 bg-emerald-950/20 p-5 text-center text-2xl font-bold text-emerald-100 transition hover:border-emerald-400 hover:bg-emerald-950/35 focus:outline-none focus:ring-2 focus:ring-emerald-300 focus:ring-offset-2 focus:ring-offset-black"
@@ -285,12 +242,8 @@ export default function ProfilePage() {
           </Link>
         </section>
 
-        <section className="grid gap-6 lg:grid-cols-[0.9fr_1.4fr]">
-          
-
-          <div className="rounded-lg border border-gray-800 bg-gray-950/80 p-6">
-            <ActivityCalendar />
-          </div>
+        <section className="rounded-lg border border-gray-800 bg-gray-950/80 p-6">
+          <ActivityCalendar />
         </section>
       </div>
     </main>

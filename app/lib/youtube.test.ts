@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { decodeHtmlEntities, formatYoutubeDuration } from "./youtube";
+import {
+  decodeHtmlEntities,
+  extractYoutubeVideoId,
+  formatYoutubeDuration,
+} from "./youtube";
 
 describe("decodeHtmlEntities", () => {
   it("decodes standard named HTML entities case-insensitively", () => {
@@ -86,5 +90,26 @@ describe("formatYoutubeDuration", () => {
     expect(formatYoutubeDuration("PT")).toBe("0:00");
     expect(formatYoutubeDuration("P1DT")).toBe("0:00");
     expect(formatYoutubeDuration("invalid")).toBe("0:00");
+  });
+});
+
+describe("extractYoutubeVideoId", () => {
+  it("extracts video IDs from standard, mobile, music, short, embed, shorts, and scheme-less YouTube URLs", () => {
+    expect(extractYoutubeVideoId("https://www.youtube.com/watch?v=jfKfPfyJRdk")).toBe("jfKfPfyJRdk");
+    expect(extractYoutubeVideoId("https://m.youtube.com/watch?v=jfKfPfyJRdk&t=42s")).toBe("jfKfPfyJRdk");
+    expect(extractYoutubeVideoId("https://music.youtube.com/watch?v=jfKfPfyJRdk")).toBe("jfKfPfyJRdk");
+    expect(extractYoutubeVideoId("https://youtu.be/jfKfPfyJRdk?si=abc")).toBe("jfKfPfyJRdk");
+    expect(extractYoutubeVideoId("https://www.youtube.com/embed/jfKfPfyJRdk")).toBe("jfKfPfyJRdk");
+    expect(extractYoutubeVideoId("https://www.youtube.com/shorts/jfKfPfyJRdk")).toBe("jfKfPfyJRdk");
+    expect(extractYoutubeVideoId("https://www.youtube.com/live/jfKfPfyJRdk")).toBe("jfKfPfyJRdk");
+    expect(extractYoutubeVideoId("youtube.com/watch?v=jfKfPfyJRdk")).toBe("jfKfPfyJRdk");
+    expect(extractYoutubeVideoId("youtu.be/jfKfPfyJRdk")).toBe("jfKfPfyJRdk");
+  });
+
+  it("returns null for plain queries, non-YouTube URLs, and invalid video IDs", () => {
+    expect(extractYoutubeVideoId("lofi ambient coding")).toBeNull();
+    expect(extractYoutubeVideoId("https://example.com/watch?v=jfKfPfyJRdk")).toBeNull();
+    expect(extractYoutubeVideoId("https://www.youtube.com/watch?v=too-short")).toBeNull();
+    expect(extractYoutubeVideoId("https://www.youtube.com/results?search_query=lofi")).toBeNull();
   });
 });

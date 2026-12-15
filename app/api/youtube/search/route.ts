@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { decodeHtmlEntities, formatYoutubeDuration } from "../../../lib/youtube";
 
 type YoutubeSearchItem = {
   id: {
@@ -7,6 +8,7 @@ type YoutubeSearchItem = {
   snippet: {
     title: string;
     channelTitle: string;
+    liveBroadcastContent?: string;
     thumbnails: {
       medium?: {
         url: string;
@@ -30,28 +32,6 @@ type YoutubeVideoDetailsItem = {
 type YoutubeVideosApiResponse = {
   items?: YoutubeVideoDetailsItem[];
 };
-
-function decodeHtmlEntities(value: string) {
-  const namedEntities: Record<string, string> = {
-    amp: "&",
-    apos: "'",
-    gt: ">",
-    lt: "<",
-    quot: "\"",
-    "#39": "'",
-  };
-
-  return value.replace(/&(#x[\da-f]+|#\d+|[a-z]+);/gi, (entity, code: string) => {
-    if (code[0] === "#") {
-      const isHex = code[1]?.toLowerCase() === "x";
-      const parsed = Number.parseInt(code.slice(isHex ? 2 : 1), isHex ? 16 : 10);
-
-      return Number.isNaN(parsed) ? entity : String.fromCodePoint(parsed);
-    }
-
-    return namedEntities[code.toLowerCase()] ?? entity;
-  });
-}
 
 export async function GET(req: Request) {
   const { searchParams } = new URL(req.url);
@@ -136,26 +116,12 @@ export async function GET(req: Request) {
       ? ((await videosResponse.json()) as YoutubeVideosApiResponse)
       : { items: [] };
 
-    // Map duration data by videoId for quick lookup
-    const durationMap: Record<string, string> = {};
+    // Map raw ISO 8601 duration by videoId for quick lookup
+    const rawDurationMap = new Map<string, string>();
     if (videosData.items) {
       videosData.items.forEach((item) => {
         if (item.contentDetails?.duration) {
-          // Convert ISO 8601 duration to MM:SS or H:MM:SS
-          const match = item.contentDetails.duration.match(/PT(\d+H)?(\d+M)?(\d+S)?/);
-          const hours = parseInt(match?.[1] || "0", 10);
-          const minutes = parseInt(match?.[2] || "0", 10);
-          const seconds = parseInt(match?.[3] || "0", 10);
-          const totalSeconds = hours * 3600 + minutes * 60 + seconds;
-          const displayHours = Math.floor(totalSeconds / 3600);
-          const displayMinutes = Math.floor((totalSeconds % 3600) / 60);
-          const displaySeconds = totalSeconds % 60;
-          
-          if (displayHours > 0) {
-            durationMap[item.id] = `${displayHours}:${displayMinutes.toString().padStart(2, "0")}:${displaySeconds.toString().padStart(2, "0")}`;
-          } else {
-            durationMap[item.id] = `${displayMinutes}:${displaySeconds.toString().padStart(2, "0")}`;
-          }
+          rawDurationMap.set(item.id, item.contentDetails.duration);
         }
       });
     }
@@ -165,7 +131,10 @@ export async function GET(req: Request) {
       title: decodeHtmlEntities(item.snippet.title),
       channel: decodeHtmlEntities(item.snippet.channelTitle),
       thumbnail: item.snippet.thumbnails.medium?.url,
-      duration: durationMap[item.id.videoId] || "0:00",
+      duration: formatYoutubeDuration(
+        rawDurationMap.get(item.id.videoId),
+        item.snippet.liveBroadcastContent
+      ),
     }));
 
     return NextResponse.json({

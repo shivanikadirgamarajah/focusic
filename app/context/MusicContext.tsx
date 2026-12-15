@@ -3,11 +3,10 @@
 import { createContext, useContext, useRef, useState, ReactNode, useEffect } from "react";
 import { filterVisibleFocusTracks, isVisibleFocusTrack, Track } from "@/app/types";
 import {
-  addFocusActivityMinutes,
-  focusActivityUpdatedEvent,
-  formatLocalDateKey,
-  readFocusActivity,
-} from "@/app/utils/focusActivity";
+  createMusicFocusTracker,
+  recordFocusMinutes,
+  type MusicFocusTracker,
+} from "@/app/lib/focusTracking";
 
 interface MusicContextType {
   currentTrack: Track | null;
@@ -28,7 +27,7 @@ export function MusicProvider({ children }: { children: ReactNode }) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [musicListeningSeconds, setMusicListeningSeconds] = useState(0);
   const tracksRef = useRef<Track[]>([]);
-  const loggedActivityDateRef = useRef<string | null>(null);
+  const focusTrackerRef = useRef<MusicFocusTracker | null>(null);
 
   function setTracks(nextTracks: Track[]) {
     const visibleTracks = filterVisibleFocusTracks(nextTracks);
@@ -67,66 +66,25 @@ export function MusicProvider({ children }: { children: ReactNode }) {
     setCurrentTrack(tracks[nextIdx]);
   }
 
-  // Track music listening time and update focus time every minute
+  // Track music listening time and record focus time & daily activity every minute
   useEffect(() => {
     if (!isPlaying) return;
 
-    // Log initial activity for the day when user starts playing
-    const today = formatLocalDateKey(new Date());
-    if (loggedActivityDateRef.current !== today) {
-      try {
-        const activityData = readFocusActivity();
-        
-        // Only initialize if there's no entry for today yet
-        if (!activityData[today]) {
-          activityData[today] = 1; // Initialize with 1 minute so it shows up in calendar
-          localStorage.setItem("focusActivity", JSON.stringify(activityData));
-          // Dispatch event asynchronously to avoid render conflicts
-          setTimeout(() => {
-            window.dispatchEvent(new Event(focusActivityUpdatedEvent));
-          }, 0);
-        }
-        loggedActivityDateRef.current = today;
-      } catch (error) {
-        console.error("Error initializing daily activity:", error);
-      }
+    if (!focusTrackerRef.current) {
+      focusTrackerRef.current = createMusicFocusTracker({
+        onSecondsChange: setMusicListeningSeconds,
+        onFocusMinute: (minutes) => {
+          recordFocusMinutes(minutes);
+        },
+      });
     }
 
-    const interval = setInterval(() => {
-      setMusicListeningSeconds((prev) => {
-        const newSeconds = prev + 1;
-        
-        // Every 60 seconds (1 minute), save to total focus time
-        if (newSeconds % 60 === 0) {
-          try {
-            const saved = localStorage.getItem("userPreferences");
-            if (saved) {
-              const preferences = JSON.parse(saved);
-              const updatedPreferences = {
-                ...preferences,
-                totalFocusTime: (preferences.totalFocusTime || 0) + 1, // Add 1 minute
-              };
-              localStorage.setItem("userPreferences", JSON.stringify(updatedPreferences));
-              // Dispatch event asynchronously to avoid render conflicts
-              setTimeout(() => {
-                window.dispatchEvent(new Event("focusic:userPreferencesUpdated"));
-              }, 0);
+    const tracker = focusTrackerRef.current;
+    tracker.start();
 
-              // Update activity calendar every hour (60 minutes)
-              if (newSeconds % 3600 === 0) {
-                addFocusActivityMinutes(60);
-              }
-            }
-          } catch (error) {
-            console.error("Error updating focus time from music:", error);
-          }
-        }
-        
-        return newSeconds;
-      });
-    }, 1000);
-
-    return () => clearInterval(interval);
+    return () => {
+      tracker.stop();
+    };
   }, [isPlaying]);
 
   return (

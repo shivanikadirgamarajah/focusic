@@ -11,10 +11,12 @@ export function formatLocalDateKey(date: Date) {
 }
 
 export function readFocusActivity(): ActivityData {
-  const saved = window.localStorage.getItem("focusActivity");
-  if (!saved) return {};
+  if (typeof window === "undefined") return {};
 
   try {
+    const saved = window.localStorage.getItem("focusActivity");
+    if (!saved) return {};
+
     const parsed = JSON.parse(saved);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return {};
@@ -27,10 +29,18 @@ export function readFocusActivity(): ActivityData {
 }
 
 export function addFocusActivityMinutes(minutes: number, date = new Date()) {
+  if (typeof window === "undefined" || !Number.isFinite(minutes) || minutes <= 0) {
+    return;
+  }
+
   const today = formatLocalDateKey(date);
   const activityData = readFocusActivity();
+  const currentMinutes =
+    typeof activityData[today] === "number" && Number.isFinite(activityData[today])
+      ? activityData[today]
+      : 0;
 
-  activityData[today] = (activityData[today] || 0) + minutes;
+  activityData[today] = currentMinutes + minutes;
   window.localStorage.setItem("focusActivity", JSON.stringify(activityData));
   window.dispatchEvent(new Event(focusActivityUpdatedEvent));
 }

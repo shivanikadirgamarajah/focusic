@@ -14,12 +14,15 @@ import {
   createPlaybackStateSyncController,
   createPlayerInitController,
   createScrubDragController,
+  findNextTrack,
   isEmbedBlockedError,
   PlaybackStateSyncController,
   PlayerInitAttemptResult,
   PlayerInitController,
+  readPlaybackProgress,
   readPlayerState,
   resolveBlockedTrackAction,
+  resolveEndedTrackAction,
   ScrubDragController,
   startProgressPolling,
 } from "@/app/lib/playback";
@@ -192,10 +195,49 @@ export default function PersistentMusicBar() {
         },
         onEnded: () => {
           if (!playerRef.current) return;
+
+          const stopEndedPlayback = () => {
+            const snapshot = readPlaybackProgress(playerRef.current);
+            if (snapshot) {
+              setElapsedTime(snapshot.elapsedTime);
+              setProgress(snapshot.progress);
+              setDuration(snapshot.duration);
+            }
+            playbackSyncControllerRef.current?.markPlaybackStopped();
+            requestPlaybackRef.current(false);
+          };
+
           try {
-            playNextRef.current();
+            if (blockedVideoIdsRef.current.size > 0) {
+              const resolution = resolveEndedTrackAction(
+                tracksRef.current,
+                currentTrackRef.current?.videoId,
+                blockedVideoIdsRef.current
+              );
+
+              if (resolution.action === "stop") {
+                stopEndedPlayback();
+                return;
+              }
+
+              if (isPlayingRef.current) {
+                playbackSyncControllerRef.current?.markPlaybackTransition();
+              }
+              setCurrentTrackRef.current(resolution.nextTrack);
+              return;
+            }
+
+            if (playNextRef.current()) {
+              if (isPlayingRef.current) {
+                playbackSyncControllerRef.current?.markPlaybackTransition();
+              }
+              return;
+            }
+
+            stopEndedPlayback();
           } catch (e) {
             console.warn("State change error:", e);
+            stopEndedPlayback();
           }
         },
       });
@@ -606,7 +648,11 @@ export default function PersistentMusicBar() {
         playerRef.current.playVideo?.();
       } else {
         getPlaybackSyncController().markPlaybackStopped();
-        if (youtubeStates && playerState === youtubeStates.PAUSED) {
+        if (
+          youtubeStates &&
+          (playerState === youtubeStates.PAUSED ||
+            playerState === youtubeStates.ENDED)
+        ) {
           return;
         }
         playerRef.current.pauseVideo?.();
@@ -735,6 +781,8 @@ export default function PersistentMusicBar() {
 
   if (!currentTrack) return null;
 
+  const canSkipToNextTrack = findNextTrack(tracks, currentTrack.videoId) !== null;
+
   return (
     <div
       className={`fixed bottom-0 left-0 right-0 z-[100] ${isExpanded
@@ -829,7 +877,7 @@ export default function PersistentMusicBar() {
               <span className="hidden sm:inline">{isPlaying ? "⏸" : "▶"}</span>
               <span className="sm:hidden">{isPlaying ? "⏸" : "▶"}</span>
             </button>
-            {tracks.length > 1 && (
+            {canSkipToNextTrack && (
               <button
                 onClick={playNext}
                 className="px-4 py-2 bg-blue-600 hover:bg-blue-700 rounded-lg font-semibold transition"

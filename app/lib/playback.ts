@@ -38,6 +38,48 @@ export function findNextUnblockedTrack<T extends { videoId: string }>(
   return null;
 }
 
+const EMPTY_BLOCKED_VIDEO_IDS: ReadonlySet<string> = new Set();
+
+export function findNextTrack<T extends { videoId: string }>(
+  tracks: readonly T[],
+  currentVideoId: string | null | undefined,
+  blockedVideoIds: ReadonlySet<string> = EMPTY_BLOCKED_VIDEO_IDS
+): T | null {
+  if (!currentVideoId) return null;
+
+  return findNextUnblockedTrack(tracks, currentVideoId, blockedVideoIds);
+}
+
+export type EndedTrackResolution<T extends { videoId: string }> =
+  | {
+      action: "play-next";
+      nextTrack: T;
+    }
+  | {
+      action: "stop";
+      nextTrack: null;
+    };
+
+export function resolveEndedTrackAction<T extends { videoId: string }>(
+  tracks: readonly T[],
+  currentVideoId: string | null | undefined,
+  blockedVideoIds: ReadonlySet<string> = EMPTY_BLOCKED_VIDEO_IDS
+): EndedTrackResolution<T> {
+  const nextTrack = findNextTrack(tracks, currentVideoId, blockedVideoIds);
+
+  if (nextTrack) {
+    return {
+      action: "play-next",
+      nextTrack,
+    };
+  }
+
+  return {
+    action: "stop",
+    nextTrack: null,
+  };
+}
+
 export type BlockedTrackResolution<T extends { videoId: string }> =
   | {
       action: "skip";

@@ -10,6 +10,8 @@ import {
   createMusicFocusTracker,
   recordFocusMinutes,
   SECONDS_PER_FOCUS_MINUTE,
+  shouldRecordMusicFocus,
+  type TimerFocusState,
 } from "./focusTracking";
 
 interface FakeBrowserEnv {
@@ -350,6 +352,165 @@ describe("Focus tracking helpers", () => {
         "2026-12-14": 1,
         "2026-12-15": 2,
       });
+
+      tracker.stop();
+    });
+  });
+
+  describe("Pomodoro timer coordination", () => {
+    it("only allows music focus recording when no Pomodoro timer is running", () => {
+      expect(shouldRecordMusicFocus(undefined)).toBe(true);
+      expect(shouldRecordMusicFocus(null)).toBe(true);
+      expect(shouldRecordMusicFocus({ isRunning: false, sessionType: "work" })).toBe(true);
+      expect(shouldRecordMusicFocus({ isRunning: false, sessionType: "break" })).toBe(true);
+      expect(shouldRecordMusicFocus({ isRunning: true, sessionType: "work" })).toBe(false);
+      expect(shouldRecordMusicFocus({ isRunning: true, sessionType: "break" })).toBe(false);
+    });
+
+    it("logs 25 minutes (not 50) for a 25-minute Pomodoro work session with music playing", () => {
+      seedPreferences(env, { totalFocusTime: 0 });
+      const todayKey = formatLocalDateKey(new Date());
+      let timerState: TimerFocusState = { isRunning: true, sessionType: "work" };
+
+      const tracker = createMusicFocusTracker({
+        onSecondsChange: () => {},
+        onFocusMinute: (minutes) => recordFocusMinutes(minutes),
+        shouldTrackFocus: () => shouldRecordMusicFocus(timerState),
+      });
+
+      tracker.start();
+      vi.advanceTimersByTime(25 * 60 * 1000);
+
+      // Music tracked listening seconds, but did not double-count focus minutes
+      expect(tracker.getSeconds()).toBe(25 * 60);
+      expect(tracker.getFocusSeconds()).toBe(0);
+      expect(readTotalFocusTime(env)).toBe(0);
+      expect(readFocusActivity()).toEqual({});
+
+      // Completing the Pomodoro work session records 25 minutes once with both keys in sync
+      timerState = { isRunning: false, sessionType: "break" };
+      const snapshots: Array<{ event: string; total: number | null; activity: number }> = [];
+      const captureSnapshot = (event: Event) => {
+        snapshots.push({
+          event: event.type,
+          total: readTotalFocusTime(env),
+          activity: readFocusActivity()[todayKey] ?? 0,
+        });
+      };
+      env.eventTarget.addEventListener(focusActivityUpdatedEvent, captureSnapshot);
+      env.eventTarget.addEventListener(USER_PREFERENCES_UPDATED_EVENT, captureSnapshot);
+
+      recordFocusMinutes(25);
+
+      expect(readTotalFocusTime(env)).toBe(25);
+      expect(readFocusActivity()).toEqual({ [todayKey]: 25 });
+      expect(snapshots).toEqual([
+        { event: focusActivityUpdatedEvent, total: 25, activity: 25 },
+        { event: USER_PREFERENCES_UPDATED_EVENT, total: 25, activity: 25 },
+      ]);
+
+      tracker.stop();
+    });
+
+    it("does not count music played during a running Pomodoro break session as focus time", () => {
+      seedPreferences(env, { totalFocusTime: 25 });
+      const todayKey = formatLocalDateKey(new Date());
+      env.localStorage.setItem("focusActivity", JSON.stringify({ [todayKey]: 25 }));
+      const timerState: TimerFocusState = { isRunning: true, sessionType: "break" };
+
+      const tracker = createMusicFocusTracker({
+        onSecondsChange: () => {},
+        onFocusMinute: (minutes) => recordFocusMinutes(minutes),
+        shouldTrackFocus: () => shouldRecordMusicFocus(timerState),
+      });
+
+      tracker.start();
+      vi.advanceTimersByTime(5 * 60 * 1000);
+
+      expect(tracker.getSeconds()).toBe(5 * 60);
+      expect(tracker.getFocusSeconds()).toBe(0);
+      expect(readTotalFocusTime(env)).toBe(25);
+      expect(readFocusActivity()).toEqual({ [todayKey]: 25 });
+      expect(env.dispatchedEvents).toEqual([]);
+
+      tracker.stop();
+    });
+
+    it("preserves partial ambient focus seconds across work and break sessions without double-counting", () => {
+      seedPreferences(env, { totalFocusTime: 0 });
+      const todayKey = formatLocalDateKey(new Date());
+      let timerState: TimerFocusState = { isRunning: false, sessionType: "work" };
+
+      const tracker = createMusicFocusTracker({
+        onSecondsChange: () => {},
+        onFocusMinute: (minutes) => recordFocusMinutes(minutes),
+        shouldTrackFocus: () => shouldRecordMusicFocus(timerState),
+      });
+
+      // 45s of ambient music before starting Pomodoro
+      tracker.start();
+      vi.advanceTimersByTime(45 * 1000);
+      expect(tracker.getFocusSeconds()).toBe(45);
+      expect(readTotalFocusTime(env)).toBe(0);
+
+      // 25m work session with music playing
+      timerState = { isRunning: true, sessionType: "work" };
+      vi.advanceTimersByTime(25 * 60 * 1000);
+      recordFocusMinutes(25);
+      expect(tracker.getFocusSeconds()).toBe(45);
+      expect(readTotalFocusTime(env)).toBe(25);
+      expect(readFocusActivity()).toEqual({ [todayKey]: 25 });
+
+      // 5m break session with music playing
+      timerState = { isRunning: true, sessionType: "break" };
+      vi.advanceTimersByTime(5 * 60 * 1000);
+      expect(tracker.getFocusSeconds()).toBe(45);
+      expect(readTotalFocusTime(env)).toBe(25);
+      expect(readFocusActivity()).toEqual({ [todayKey]: 25 });
+
+      // 15s more ambient music after break ends completes the prior 45s minute
+      timerState = { isRunning: false, sessionType: "work" };
+      vi.advanceTimersByTime(15 * 1000);
+
+      expect(tracker.getSeconds()).toBe(45 + 25 * 60 + 5 * 60 + 15);
+      expect(tracker.getFocusSeconds()).toBe(60);
+      expect(readTotalFocusTime(env)).toBe(26);
+      expect(readFocusActivity()).toEqual({ [todayKey]: 26 });
+
+      tracker.stop();
+    });
+
+    it("counts music during a paused work gap without double-counting the resumed work session", () => {
+      seedPreferences(env, { totalFocusTime: 0 });
+      const todayKey = formatLocalDateKey(new Date());
+      let timerState: TimerFocusState = { isRunning: true, sessionType: "work" };
+
+      const tracker = createMusicFocusTracker({
+        onSecondsChange: () => {},
+        onFocusMinute: (minutes) => recordFocusMinutes(minutes),
+        shouldTrackFocus: () => shouldRecordMusicFocus(timerState),
+      });
+
+      tracker.start();
+
+      // 10m running work session
+      vi.advanceTimersByTime(10 * 60 * 1000);
+      expect(readTotalFocusTime(env)).toBe(0);
+
+      // 5m paused while music keeps playing
+      timerState = { isRunning: false, sessionType: "work" };
+      vi.advanceTimersByTime(5 * 60 * 1000);
+      expect(readTotalFocusTime(env)).toBe(5);
+      expect(readFocusActivity()).toEqual({ [todayKey]: 5 });
+
+      // Resume remaining 15m of work session and complete
+      timerState = { isRunning: true, sessionType: "work" };
+      vi.advanceTimersByTime(15 * 60 * 1000);
+      timerState = { isRunning: false, sessionType: "break" };
+      recordFocusMinutes(25);
+
+      expect(readTotalFocusTime(env)).toBe(30);
+      expect(readFocusActivity()).toEqual({ [todayKey]: 30 });
 
       tracker.stop();
     });

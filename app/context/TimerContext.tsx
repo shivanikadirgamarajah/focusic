@@ -9,7 +9,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { addFocusActivityMinutes } from "@/app/utils/focusActivity";
+import { recordFocusMinutes, type TimerFocusState } from "@/app/lib/focusTracking";
 import {
   DEFAULT_BREAK_MINUTES,
   DEFAULT_FOCUS_MINUTES,
@@ -81,36 +81,8 @@ function playBeep() {
   }
 }
 
-function recordCompletedWorkSession(completedFocusMinutes: number) {
-  try {
-    const saved = window.localStorage.getItem("userPreferences");
-    if (saved) {
-      const parsed = JSON.parse(saved);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const currentTotal =
-          typeof parsed.totalFocusTime === "number" && Number.isFinite(parsed.totalFocusTime)
-            ? parsed.totalFocusTime
-            : 0;
-        const updatedPreferences = {
-          ...parsed,
-          totalFocusTime: currentTotal + completedFocusMinutes,
-        };
-        window.localStorage.setItem("userPreferences", JSON.stringify(updatedPreferences));
-        window.dispatchEvent(new Event(USER_PREFERENCES_UPDATED_EVENT));
-      }
-    }
-  } catch (error) {
-    console.error("Error updating total focus time:", error);
-  }
-
-  try {
-    addFocusActivityMinutes(completedFocusMinutes);
-  } catch (error) {
-    console.error("Error updating focus activity:", error);
-  }
-}
-
 const TimerContext = createContext<TimerContextType | undefined>(undefined);
+const TimerFocusContext = createContext<(() => TimerFocusState) | null>(null);
 
 export function TimerProvider({ children }: { children: ReactNode }) {
   const [focusMinutes, setFocusMinutes] = useState(DEFAULT_FOCUS_MINUTES);
@@ -210,7 +182,7 @@ export function TimerProvider({ children }: { children: ReactNode }) {
     setTimerSecondsState(next.timerSeconds);
 
     if (completedSession === "work") {
-      recordCompletedWorkSession(durations.focusMinutes);
+      recordFocusMinutes(durations.focusMinutes);
     }
 
     playBeep();
@@ -344,24 +316,34 @@ export function TimerProvider({ children }: { children: ReactNode }) {
     }
   }, [timerSeconds, isRunning, sessionType, initialized]);
 
+  const getTimerFocusState = useCallback<() => TimerFocusState>(
+    () => ({
+      isRunning: isRunningRef.current,
+      sessionType: sessionTypeRef.current,
+    }),
+    []
+  );
+
   return (
-    <TimerContext.Provider
-      value={{
-        timerSeconds,
-        isRunning,
-        sessionType,
-        focusMinutes,
-        breakMinutes,
-        setTimerSeconds,
-        setIsRunning,
-        setSessionType,
-        toggleTimer,
-        resetTimer,
-        switchSession,
-      }}
-    >
-      {children}
-    </TimerContext.Provider>
+    <TimerFocusContext.Provider value={getTimerFocusState}>
+      <TimerContext.Provider
+        value={{
+          timerSeconds,
+          isRunning,
+          sessionType,
+          focusMinutes,
+          breakMinutes,
+          setTimerSeconds,
+          setIsRunning,
+          setSessionType,
+          toggleTimer,
+          resetTimer,
+          switchSession,
+        }}
+      >
+        {children}
+      </TimerContext.Provider>
+    </TimerFocusContext.Provider>
   );
 }
 
@@ -371,4 +353,8 @@ export function useTimer() {
     throw new Error("useTimer must be used within TimerProvider");
   }
   return context;
+}
+
+export function useTimerFocusStateGetter() {
+  return useContext(TimerFocusContext);
 }

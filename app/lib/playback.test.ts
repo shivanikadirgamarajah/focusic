@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { createMusicFocusTracker } from "./focusTracking";
 import {
   calculateScrubPosition,
   canStartScrubbing,
@@ -8,6 +9,7 @@ import {
   EMBED_BLOCKED_ALL_TRACKS_NOTICE,
   EMBED_BLOCKED_SINGLE_TRACK_NOTICE,
   EMBED_BLOCKED_SKIPPING_NOTICE,
+  findNextTrack,
   findNextUnblockedTrack,
   isEmbedBlockedError,
   PlaybackProgressPlayer,
@@ -15,6 +17,7 @@ import {
   readPlaybackProgress,
   readPlayerState,
   resolveBlockedTrackAction,
+  resolveEndedTrackAction,
   ScrubDragEventTarget,
   startProgressPolling,
   YouTubePlayerStates,
@@ -1169,6 +1172,304 @@ describe("Playback embed-blocked helpers", () => {
       vi.advanceTimersByTime(1000);
       expect(onPaused).not.toHaveBeenCalled();
       expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+
+  describe("findNextTrack and resolveEndedTrackAction", () => {
+    describe("findNextTrack", () => {
+      it("returns null for an empty playlist or missing active videoId", () => {
+        expect(findNextTrack([], "track-1")).toBeNull();
+        expect(findNextTrack(playlist, null)).toBeNull();
+        expect(findNextTrack(playlist, undefined)).toBeNull();
+        expect(findNextTrack(playlist, "")).toBeNull();
+      });
+
+      it("returns null for a single-track playlist or duplicate-only playlist", () => {
+        expect(findNextTrack([playlist[0]], "track-1")).toBeNull();
+        expect(findNextTrack([playlist[0], playlist[0]], "track-1")).toBeNull();
+      });
+
+      it("advances to the next distinct track and wraps around in multi-track playlists", () => {
+        expect(findNextTrack(playlist, "track-1")).toEqual(playlist[1]);
+        expect(findNextTrack(playlist, "track-2")).toEqual(playlist[2]);
+        expect(findNextTrack(playlist, "track-3")).toEqual(playlist[0]);
+      });
+
+      it("skips duplicate entries of the active track to find the next distinct track", () => {
+        const withDuplicates = [playlist[0], playlist[0], playlist[1]];
+        expect(findNextTrack(withDuplicates, "track-1")).toEqual(playlist[1]);
+      });
+
+      it("advances into the playlist when the active track is external", () => {
+        expect(findNextTrack([playlist[0]], "external-track")).toEqual(playlist[0]);
+      });
+
+      it("skips blocked tracks and returns null when no other unblocked track remains", () => {
+        expect(
+          findNextTrack(playlist, "track-1", new Set(["track-2"]))
+        ).toEqual(playlist[2]);
+        expect(
+          findNextTrack(playlist, "track-1", new Set(["track-2", "track-3"]))
+        ).toBeNull();
+      });
+    });
+
+    describe("resolveEndedTrackAction", () => {
+      it("stops playback when a single-track playlist ends", () => {
+        expect(resolveEndedTrackAction([playlist[0]], "track-1")).toEqual({
+          action: "stop",
+          nextTrack: null,
+        });
+      });
+
+      it("stops playback when tracks is empty on track end", () => {
+        expect(resolveEndedTrackAction([], "track-1")).toEqual({
+          action: "stop",
+          nextTrack: null,
+        });
+      });
+
+      it("stops playback when playlist contains only duplicates of the ended track", () => {
+        expect(
+          resolveEndedTrackAction([playlist[0], playlist[0]], "track-1")
+        ).toEqual({
+          action: "stop",
+          nextTrack: null,
+        });
+      });
+
+      it("stops playback when all other tracks in the playlist are embed-blocked", () => {
+        expect(
+          resolveEndedTrackAction(
+            [playlist[0], playlist[1]],
+            "track-1",
+            new Set(["track-2"])
+          )
+        ).toEqual({
+          action: "stop",
+          nextTrack: null,
+        });
+      });
+
+      it("advances to the next playable track in a multi-track playlist", () => {
+        expect(resolveEndedTrackAction(playlist, "track-1")).toEqual({
+          action: "play-next",
+          nextTrack: playlist[1],
+        });
+        expect(resolveEndedTrackAction(playlist, "track-3")).toEqual({
+          action: "play-next",
+          nextTrack: playlist[0],
+        });
+        expect(
+          resolveEndedTrackAction(playlist, "track-1", new Set(["track-2"]))
+        ).toEqual({
+          action: "play-next",
+          nextTrack: playlist[2],
+        });
+      });
+    });
+
+    describe("end-of-track playback and focus tracking lifecycle", () => {
+      const playerStates: YouTubePlayerStates = {
+        UNSTARTED: -1,
+        ENDED: 0,
+        PLAYING: 1,
+        PAUSED: 2,
+        BUFFERING: 3,
+        CUED: 5,
+      };
+
+      beforeEach(() => {
+        vi.useFakeTimers();
+      });
+
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      it("stops isPlaying, progress polling, and focus minute logging when a single-track playlist ends", () => {
+        let currentTrack = playlist[0];
+        const tracks = [playlist[0]];
+        let isPlaying = true;
+        let focusMinutes = 0;
+        let currentTime = 0;
+        const progressUpdates: PlaybackProgressSnapshot[] = [];
+        let stopPolling: (() => void) | null = null;
+
+        const focusTracker = createMusicFocusTracker({
+          onSecondsChange: () => {},
+          onFocusMinute: (minutes) => {
+            focusMinutes += minutes;
+          },
+        });
+
+        const setPlaying = (nextPlaying: boolean) => {
+          isPlaying = nextPlaying;
+          if (nextPlaying) {
+            focusTracker.start();
+            if (!stopPolling) {
+              stopPolling = startProgressPolling(
+                () => ({
+                  getCurrentTime: () => currentTime,
+                  getDuration: () => 90,
+                }),
+                (snapshot) => {
+                  progressUpdates.push(snapshot);
+                },
+                1000
+              );
+            }
+          } else {
+            focusTracker.stop();
+            stopPolling?.();
+            stopPolling = null;
+          }
+        };
+
+        const controller = createPlaybackStateSyncController({
+          isPlaying: () => isPlaying,
+          onPlaying: () => setPlaying(true),
+          onPaused: () => setPlaying(false),
+          onEnded: () => {
+            const resolution = resolveEndedTrackAction(
+              tracks,
+              currentTrack.videoId
+            );
+            if (resolution.action === "stop") {
+              controller.markPlaybackStopped();
+              setPlaying(false);
+              return;
+            }
+            currentTrack = resolution.nextTrack;
+          },
+        });
+
+        // Start playback and listen for 1 minute (60s -> 1 focus minute logged)
+        controller.handleStateChange(playerStates.PLAYING, playerStates);
+        currentTime = 60;
+        vi.advanceTimersByTime(60_000);
+        expect(isPlaying).toBe(true);
+        expect(focusMinutes).toBe(1);
+        const updatesBeforeEnd = progressUpdates.length;
+        expect(updatesBeforeEnd).toBeGreaterThan(0);
+
+        // Single track finishes at 90s
+        currentTime = 90;
+        vi.advanceTimersByTime(30_000);
+        controller.handleStateChange(playerStates.ENDED, playerStates);
+
+        expect(isPlaying).toBe(false);
+        expect(currentTrack).toEqual(playlist[0]);
+        expect(focusTracker.isRunning()).toBe(false);
+        expect(vi.getTimerCount()).toBe(0);
+
+        // Sitting idle after the track ended must not poll or inflate focus time
+        const updatesAtEnd = progressUpdates.length;
+        vi.advanceTimersByTime(300_000);
+        expect(focusMinutes).toBe(1);
+        expect(progressUpdates.length).toBe(updatesAtEnd);
+
+        // User replays the track manually; playback and focus tracking resume cleanly
+        currentTime = 0;
+        controller.handleStateChange(playerStates.PLAYING, playerStates);
+        expect(isPlaying).toBe(true);
+        expect(focusTracker.isRunning()).toBe(true);
+
+        vi.advanceTimersByTime(30_000);
+        expect(focusMinutes).toBe(2);
+
+        setPlaying(false);
+      });
+
+      it("stops isPlaying and focus tracking when tracks is empty on ENDED", () => {
+        const tracks: typeof playlist = [];
+        let isPlaying = true;
+        let focusMinutes = 0;
+
+        const focusTracker = createMusicFocusTracker({
+          onSecondsChange: () => {},
+          onFocusMinute: (minutes) => {
+            focusMinutes += minutes;
+          },
+        });
+        focusTracker.start();
+
+        const controller = createPlaybackStateSyncController({
+          isPlaying: () => isPlaying,
+          onPlaying: () => {
+            isPlaying = true;
+            focusTracker.start();
+          },
+          onPaused: () => {
+            isPlaying = false;
+            focusTracker.stop();
+          },
+          onEnded: () => {
+            const resolution = resolveEndedTrackAction(
+              tracks,
+              playlist[0].videoId
+            );
+            if (resolution.action === "stop") {
+              controller.markPlaybackStopped();
+              isPlaying = false;
+              focusTracker.stop();
+            }
+          },
+        });
+
+        controller.handleStateChange(playerStates.ENDED, playerStates);
+        expect(isPlaying).toBe(false);
+        expect(focusTracker.isRunning()).toBe(false);
+
+        vi.advanceTimersByTime(180_000);
+        expect(focusMinutes).toBe(0);
+      });
+
+      it("advances to a distinct next track and continues playing in a multi-track playlist", () => {
+        let currentTrack = playlist[0];
+        let isPlaying = true;
+        const loadedVideoIds: string[] = [];
+
+        const controller = createPlaybackStateSyncController({
+          isPlaying: () => isPlaying,
+          onPlaying: () => {
+            isPlaying = true;
+          },
+          onPaused: () => {
+            isPlaying = false;
+          },
+          onEnded: () => {
+            const resolution = resolveEndedTrackAction(
+              playlist,
+              currentTrack.videoId
+            );
+            if (resolution.action === "stop") {
+              controller.markPlaybackStopped();
+              isPlaying = false;
+              return;
+            }
+            controller.markPlaybackTransition();
+            currentTrack = resolution.nextTrack;
+            loadedVideoIds.push(currentTrack.videoId);
+          },
+        });
+
+        controller.handleStateChange(playerStates.ENDED, playerStates);
+        expect(isPlaying).toBe(true);
+        expect(currentTrack).toEqual(playlist[1]);
+        expect(loadedVideoIds).toEqual(["track-2"]);
+
+        controller.handleStateChange(playerStates.PLAYING, playerStates);
+        controller.handleStateChange(playerStates.ENDED, playerStates);
+        expect(currentTrack).toEqual(playlist[2]);
+
+        controller.handleStateChange(playerStates.PLAYING, playerStates);
+        controller.handleStateChange(playerStates.ENDED, playerStates);
+        expect(currentTrack).toEqual(playlist[0]);
+        expect(loadedVideoIds).toEqual(["track-2", "track-3", "track-1"]);
+
+        controller.cancel();
+      });
     });
   });
 });

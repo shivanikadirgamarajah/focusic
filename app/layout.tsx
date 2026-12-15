@@ -22,13 +22,13 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       className={`${geistSans.variable} ${geistMono.variable}`}
     >
       <body className="flex flex-col min-h-screen pb-32">
-        <MusicProvider>
-          <TimerProvider>
+        <TimerProvider>
+          <MusicProvider>
             <Header />
             {children}
             <PersistentMusicBar />
-          </TimerProvider>
-        </MusicProvider>
+          </MusicProvider>
+        </TimerProvider>
       </body>
     </html>
   );

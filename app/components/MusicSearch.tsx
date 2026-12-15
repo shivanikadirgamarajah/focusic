@@ -1,35 +1,68 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import TypedText from "./TypedText";
 import { Track } from "@/app/types";
+import {
+  createTrackFeedRequestController,
+  isAbortError,
+  type TrackFeedRequestController,
+} from "@/app/lib/trackRequests";
 
 interface MusicSearchProps {
   onSearch: (tracks: Track[], metadata?: { query: string; nextPageToken: string | null }) => void;
+  onSearchStart?: () => void;
+  onSearchEnd?: () => void;
   loading?: boolean;
 }
 
 
-export default function MusicSearch({ onSearch, loading = false }: MusicSearchProps) {
+export default function MusicSearch({
+  onSearch,
+  onSearchStart,
+  onSearchEnd,
+  loading = false,
+}: MusicSearchProps) {
   const [mood, setMood] = useState("");
   const [isLoading, setIsLoading] = useState(false);
+  const requestControllerRef = useRef<TrackFeedRequestController | null>(null);
 
+  function getRequestController(): TrackFeedRequestController {
+    if (!requestControllerRef.current) {
+      requestControllerRef.current = createTrackFeedRequestController();
+    }
+    return requestControllerRef.current;
+  }
 
+  useEffect(() => {
+    const controller = getRequestController();
+    return () => {
+      controller.cancelAll();
+    };
+  }, []);
 
   async function handleSearch() {
     if (!mood) return;
-    
+
+    const queryMood = mood;
+    const request = getRequestController().startPrimary();
+
     // Track search in history
     const searchHistory = JSON.parse(localStorage.getItem("searchHistory") || "[]");
-    searchHistory.push(mood);
+    searchHistory.push(queryMood);
     localStorage.setItem("searchHistory", JSON.stringify(searchHistory.slice(-20))); // Keep last 20
-    
+
     setIsLoading(true);
+    onSearchStart?.();
     try {
       const ytRes = await fetch(
-        `/api/youtube/search?q=${encodeURIComponent(mood + " ambient focus music")}`
+        `/api/youtube/search?q=${encodeURIComponent(queryMood + " ambient focus music")}`,
+        { signal: request.signal }
       );
+      if (!request.isCurrent()) return;
+
       const { videos, nextPageToken } = await ytRes.json();
+      if (!request.isCurrent()) return;
 
       if (!Array.isArray(videos) || videos.length === 0) {
         throw new Error("No tracks found");
@@ -38,18 +71,22 @@ export default function MusicSearch({ onSearch, loading = false }: MusicSearchPr
       const aiRes = await fetch("/api/ai/classify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mood, tracks: videos }),
+        body: JSON.stringify({ mood: queryMood, tracks: videos }),
+        signal: request.signal,
       });
+      if (!request.isCurrent()) return;
 
       console.log("AI response status:", aiRes.status);
-      
+
       const aiData = await aiRes.json();
+      if (!request.isCurrent()) return;
+
       console.log("AI response data:", aiData);
-      
+
       if (!aiData.result) {
         throw new Error("No Fresult in AI response");
       }
-      
+
       const classifiedTracks = JSON.parse(aiData.result);
       console.log("Classified tracks:", classifiedTracks);
       const durationMap: Record<string, string> = {};
@@ -62,16 +99,24 @@ export default function MusicSearch({ onSearch, loading = false }: MusicSearchPr
         ...track,
         duration: durationMap[track.videoId] || track.duration,
       }));
-      
+
+      if (!request.isCurrent()) return;
+
       onSearch(tracksWithDurations, {
-        query: `${mood} ambient focus music`,
+        query: `${queryMood} ambient focus music`,
         nextPageToken: nextPageToken || null,
       });
     } catch (error) {
+      if (!request.isCurrent() || isAbortError(error)) {
+        return;
+      }
       console.error(error);
       alert("Something went wrong getting recommendations.");
     } finally {
-      setIsLoading(false);
+      if (request.finish()) {
+        setIsLoading(false);
+        onSearchEnd?.();
+      }
     }
   }
 

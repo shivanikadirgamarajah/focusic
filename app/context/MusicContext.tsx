@@ -13,9 +13,14 @@ import { filterVisibleFocusTracks, isVisibleFocusTrack, Track } from "@/app/type
 import {
   createMusicFocusTracker,
   recordFocusMinutes,
+  shouldRecordMusicFocus,
   type MusicFocusTracker,
 } from "@/app/lib/focusTracking";
+import { useTimerFocusStateGetter } from "@/app/context/TimerContext";
 import type { PlaybackSource } from "@/app/lib/likedSongs";
+import { findNextTrack } from "@/app/lib/playback";
+
+type TracksUpdater = Track[] | ((previousTracks: Track[]) => Track[]);
 
 interface MusicContextType {
   currentTrack: Track | null;
@@ -23,9 +28,9 @@ interface MusicContextType {
   isPlaying: boolean;
   playbackSource: PlaybackSource;
   setCurrentTrack: (track: Track | null) => void;
-  setTracks: (tracks: Track[], source?: PlaybackSource) => void;
+  setTracks: (tracks: TracksUpdater, source?: PlaybackSource) => void;
   setIsPlaying: (playing: boolean) => void;
-  playNext: () => void;
+  playNext: () => boolean;
   musicListeningSeconds: number;
 }
 
@@ -40,34 +45,49 @@ export function MusicProvider({ children }: { children: ReactNode }) {
   const currentTrackRef = useRef<Track | null>(null);
   const tracksRef = useRef<Track[]>([]);
   const focusTrackerRef = useRef<MusicFocusTracker | null>(null);
+  const getTimerFocusState = useTimerFocusStateGetter();
+  const getTimerFocusStateRef = useRef(getTimerFocusState);
 
   useEffect(() => {
     currentTrackRef.current = currentTrack;
   }, [currentTrack]);
 
-  const setTracks = useCallback((nextTracks: Track[], source: PlaybackSource = "default") => {
-    const visibleTracks = filterVisibleFocusTracks(nextTracks);
-    tracksRef.current = visibleTracks;
-    setTracksState(visibleTracks);
-    setPlaybackSource(visibleTracks.length > 0 ? source : "default");
+  useEffect(() => {
+    getTimerFocusStateRef.current = getTimerFocusState;
+  }, [getTimerFocusState]);
 
-    if (visibleTracks.length === 0) {
-      setCurrentTrackState(null);
-      setIsPlaying(false);
-      return;
-    }
+  const setTracks = useCallback(
+    (nextTracksOrUpdater: TracksUpdater, source: PlaybackSource = "default") => {
+      const nextTracks =
+        typeof nextTracksOrUpdater === "function"
+          ? nextTracksOrUpdater(tracksRef.current)
+          : nextTracksOrUpdater;
+      const visibleTracks = filterVisibleFocusTracks(nextTracks);
+      tracksRef.current = visibleTracks;
+      setTracksState(visibleTracks);
+      setPlaybackSource(visibleTracks.length > 0 ? source : "default");
 
-    setCurrentTrackState((previousTrack) => {
-      if (!previousTrack) return previousTrack;
-      const currentTrackIsVisible = visibleTracks.some(
-        (track) => track.videoId === previousTrack.videoId
-      );
-      return currentTrackIsVisible ? previousTrack : visibleTracks[0] || null;
-    });
-  }, []);
+      if (visibleTracks.length === 0) {
+        currentTrackRef.current = null;
+        setCurrentTrackState(null);
+        setIsPlaying(false);
+        return;
+      }
+
+      setCurrentTrackState((previousTrack) => {
+        if (!previousTrack) return previousTrack;
+        const currentTrackIsVisible = visibleTracks.some(
+          (track) => track.videoId === previousTrack.videoId
+        );
+        return currentTrackIsVisible ? previousTrack : visibleTracks[0] || null;
+      });
+    },
+    []
+  );
 
   const setCurrentTrack = useCallback((track: Track | null) => {
     if (!track) {
+      currentTrackRef.current = null;
       setCurrentTrackState(null);
       setIsPlaying(false);
       setPlaybackSource("default");
@@ -76,6 +96,7 @@ export function MusicProvider({ children }: { children: ReactNode }) {
 
     const visibleTrack = isVisibleFocusTrack(track) ? track : tracksRef.current[0] || null;
 
+    currentTrackRef.current = visibleTrack;
     setCurrentTrackState(visibleTrack);
     if (!visibleTrack) {
       setIsPlaying(false);
@@ -94,13 +115,16 @@ export function MusicProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const playNext = useCallback(() => {
+  const playNext = useCallback((): boolean => {
     const activeTrack = currentTrackRef.current;
     const activeTracks = tracksRef.current;
-    if (!activeTrack || activeTracks.length === 0) return;
-    const currentIdx = activeTracks.findIndex(t => t.videoId === activeTrack.videoId);
-    const nextIdx = (currentIdx + 1) % activeTracks.length;
-    setCurrentTrack(activeTracks[nextIdx]);
+    const nextTrack = findNextTrack(activeTracks, activeTrack?.videoId);
+    if (!nextTrack) {
+      return false;
+    }
+
+    setCurrentTrack(nextTrack);
+    return true;
   }, [setCurrentTrack]);
 
   // Track music listening time and record focus time & daily activity every minute
@@ -113,6 +137,8 @@ export function MusicProvider({ children }: { children: ReactNode }) {
         onFocusMinute: (minutes) => {
           recordFocusMinutes(minutes);
         },
+        shouldTrackFocus: () =>
+          shouldRecordMusicFocus(getTimerFocusStateRef.current?.()),
       });
     }
 

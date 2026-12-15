@@ -8,6 +8,13 @@ import TrackList from "@/app/components/TrackList";
 import LoadingSpinner from "@/app/components/LoadingSpinner";
 import { useMusic } from "@/app/context/MusicContext";
 import { createFallbackTracks, FallbackVideo, Track } from "@/app/types";
+import {
+  createTrackFeedRequestController,
+  isAbortError,
+  mergeUniqueTracks,
+  type TrackFeedRequestController,
+  type TrackRequestHandle,
+} from "@/app/lib/trackRequests";
 
 type YoutubeVideo = FallbackVideo;
 
@@ -68,23 +75,51 @@ export default function ThemePage() {
   const { tracks, currentTrack, setTracks, setCurrentTrack, setIsPlaying } = useMusic();
   const [isLoading, setIsLoading] = useState(true);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
-  const [nextPageToken, setNextPageToken] = useState<string | null>(null);
+  const [pagination, setPagination] = useState<{
+    theme: string;
+    nextPageToken: string | null;
+  }>({ theme: "", nextPageToken: null });
   const [error, setError] = useState<string | null>(null);
   const loadMoreSentinelRef = useRef<HTMLElement>(null);
-  const loadMoreInFlightRef = useRef(false);
   const loadMoreHandlerRef = useRef<() => Promise<void>>(async () => {});
+  const tracksRef = useRef(tracks);
+  const currentTrackRef = useRef(currentTrack);
+  const requestControllerRef = useRef<TrackFeedRequestController | null>(null);
+
+  const nextPageToken = pagination.theme === theme ? pagination.nextPageToken : null;
+
+  useEffect(() => {
+    tracksRef.current = tracks;
+  }, [tracks]);
+
+  useEffect(() => {
+    currentTrackRef.current = currentTrack;
+  }, [currentTrack]);
+
+  function getRequestController(): TrackFeedRequestController {
+    if (!requestControllerRef.current) {
+      requestControllerRef.current = createTrackFeedRequestController();
+    }
+    return requestControllerRef.current;
+  }
 
   const getTimestamp = () => {
     return Date.now();
   };
 
-  async function fetchThemeVideos(query: string, pageToken?: string | null) {
+  async function fetchThemeVideos(
+    query: string,
+    pageToken?: string | null,
+    signal?: AbortSignal
+  ) {
     const params = new URLSearchParams({ q: query });
     if (pageToken) {
       params.set("pageToken", pageToken);
     }
 
-    const searchRes = await fetch(`/api/youtube/search?${params.toString()}`);
+    const searchRes = await fetch(`/api/youtube/search?${params.toString()}`, {
+      signal,
+    });
 
     if (!searchRes.ok) {
       let errorDetails = "";
@@ -110,13 +145,15 @@ export default function ThemePage() {
   async function classifyOrFallback(
     videos: YoutubeVideo[],
     mood: string,
-    fallbackReason: string
+    fallbackReason: string,
+    signal?: AbortSignal
   ) {
     try {
       const classifyRes = await fetch("/api/ai/classify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ tracks: videos, mood }),
+        signal,
       });
 
       if (!classifyRes.ok) {
@@ -151,6 +188,10 @@ export default function ThemePage() {
         usedFallback: false,
       };
     } catch (classifyError) {
+      if (signal?.aborted || isAbortError(classifyError)) {
+        throw classifyError;
+      }
+
       console.warn("Classify API error, using fallback:", classifyError);
       const timestamp = getTimestamp();
       const fallbackTracks = createFallbackTracks(videos, {
@@ -165,85 +206,112 @@ export default function ThemePage() {
     }
   }
 
-  function mergeUniqueTracks(existingTracks: Track[], newTracks: Track[]) {
-    const seenVideoIds = new Set(existingTracks.map((track) => track.videoId));
-    const uniqueTracks = newTracks.filter((track) => {
-      if (seenVideoIds.has(track.videoId)) {
-        return false;
-      }
+  async function handleSearch(
+    requestedTheme: string,
+    query: string,
+    request: TrackRequestHandle
+  ) {
+    if (!request.isCurrent()) return;
 
-      seenVideoIds.add(track.videoId);
-      return true;
-    });
-
-    return [...existingTracks, ...uniqueTracks];
-  }
-
-  async function handleSearch(query: string) {
     setIsLoading(true);
+    setIsLoadingMore(false);
     setError(null);
-    setNextPageToken(null);
+    setPagination({ theme: requestedTheme, nextPageToken: null });
+
     try {
-      const { videos, nextPageToken: newNextPageToken } = await fetchThemeVideos(query);
-      setNextPageToken(newNextPageToken);
+      const { videos, nextPageToken: newNextPageToken } = await fetchThemeVideos(
+        query,
+        null,
+        request.signal
+      );
+      if (!request.isCurrent()) return;
+
+      setPagination({ theme: requestedTheme, nextPageToken: newNextPageToken });
 
       if (!Array.isArray(videos) || videos.length === 0) {
         setError("No tracks found for this theme");
-        setIsLoading(false);
         return;
       }
 
       const { tracks: themeTracks, usedFallback } = await classifyOrFallback(
         videos,
-        theme,
-        "From theme search results"
+        requestedTheme,
+        "From theme search results",
+        request.signal
       );
+      if (!request.isCurrent()) return;
 
-      const isSame = tracks.length === themeTracks.length && tracks.every((t, i) => t.videoId === themeTracks[i].videoId);
+      const latestTracks = tracksRef.current;
+      const latestCurrentTrack = currentTrackRef.current;
+      const isSame =
+        latestTracks.length === themeTracks.length &&
+        latestTracks.every((t, i) => t.videoId === themeTracks[i].videoId);
       if (!isSame) {
         setTracks(themeTracks);
       }
-      if (!currentTrack || currentTrack.videoId !== themeTracks[0]?.videoId) {
-        setCurrentTrack(themeTracks[0] || null);
-        setIsPlaying(true);
+
+      const nextTrack = themeTracks[0] || null;
+      if (!latestCurrentTrack || latestCurrentTrack.videoId !== nextTrack?.videoId) {
+        setCurrentTrack(nextTrack);
+        if (nextTrack) {
+          setIsPlaying(true);
+        }
       }
+
       if (usedFallback) {
         setError("AI classification unavailable, showing search results");
       }
     } catch (error) {
+      if (!request.isCurrent() || isAbortError(error)) {
+        return;
+      }
       console.error("Error:", error);
       setError(error instanceof Error ? error.message : "Unknown error occurred");
     } finally {
-      setIsLoading(false);
+      if (request.finish()) {
+        setIsLoading(false);
+      }
     }
   }
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = getRequestController();
+    const request = controller.startPrimary();
     const description = themeDescriptions[theme] || theme;
+
     void Promise.resolve().then(() => {
-      if (!cancelled) {
-        void handleSearch(description);
+      if (request.isCurrent()) {
+        void handleSearch(theme, description, request);
       }
     });
 
     return () => {
-      cancelled = true;
+      controller.cancelAll();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [theme]);
 
   async function handleLoadMore() {
-    if (!nextPageToken || loadMoreInFlightRef.current) return;
+    if (!nextPageToken) return;
 
-    loadMoreInFlightRef.current = true;
+    const request = getRequestController().startLoadMore();
+    if (!request) return;
+
+    const activeTheme = theme;
+    const pageToken = nextPageToken;
     setIsLoadingMore(true);
     setError(null);
 
     try {
-      const description = themeDescriptions[theme] || theme;
-      const { videos, nextPageToken: newNextPageToken } = await fetchThemeVideos(description, nextPageToken);
-      setNextPageToken(newNextPageToken);
+      const description = themeDescriptions[activeTheme] || activeTheme;
+      const { videos, nextPageToken: newNextPageToken } = await fetchThemeVideos(
+        description,
+        pageToken,
+        request.signal
+      );
+      if (!request.isCurrent()) return;
+
+      setPagination({ theme: activeTheme, nextPageToken: newNextPageToken });
 
       if (videos.length === 0) {
         return;
@@ -251,27 +319,33 @@ export default function ThemePage() {
 
       const { tracks: moreTracks, usedFallback } = await classifyOrFallback(
         videos,
-        theme,
-        "From additional theme search results"
+        activeTheme,
+        "From additional theme search results",
+        request.signal
       );
-      const mergedTracks = mergeUniqueTracks(tracks, moreTracks);
-      setTracks(mergedTracks);
+      if (!request.isCurrent()) return;
+
+      setTracks((previousTracks) => mergeUniqueTracks(previousTracks, moreTracks));
 
       if (usedFallback) {
         setError("AI classification unavailable for the new songs, showing search results");
       }
     } catch (error) {
+      if (!request.isCurrent() || isAbortError(error)) {
+        return;
+      }
       console.error("Error loading more tracks:", error);
       setError(error instanceof Error ? error.message : "Unable to load more tracks");
     } finally {
-      loadMoreInFlightRef.current = false;
-      setIsLoadingMore(false);
+      if (request.finish()) {
+        setIsLoadingMore(false);
+      }
     }
   }
 
   useEffect(() => {
     loadMoreHandlerRef.current = handleLoadMore;
-  }, [handleLoadMore]);
+  });
 
   useEffect(() => {
     const sentinel = loadMoreSentinelRef.current;

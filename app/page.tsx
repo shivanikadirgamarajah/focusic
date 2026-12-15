@@ -8,6 +8,13 @@ import { useMusic } from "@/app/context/MusicContext";
 import { createFallbackTracks, FallbackVideo, Track } from "@/app/types";
 import { pickRandomNextTrack } from "@/app/lib/shuffle";
 import { readLikedSongs } from "@/app/lib/likedSongs";
+import {
+  createTrackFeedRequestController,
+  isAbortError,
+  mergeUniqueTracks,
+  type TrackFeedRequestController,
+  type TrackRequestHandle,
+} from "@/app/lib/trackRequests";
 
 type UserPreferences = {
   workType?: string;
@@ -22,13 +29,38 @@ export default function Home() {
   const { tracks, currentTrack, setTracks, setCurrentTrack, setIsPlaying } = useMusic();
   const [isLoadingRecommendations, setIsLoadingRecommendations] = useState(false);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [isSearching, setIsSearching] = useState(false);
   const [hasPerformedSearch, setHasPerformedSearch] = useState(false);
   const [nextPageToken, setNextPageToken] = useState<string | null>(null);
   const [lastSearchQuery, setLastSearchQuery] = useState<string | null>(null);
   const [userPreferences, setUserPreferences] = useState<UserPreferences | null>(null);
   const loadMoreSentinelRef = useRef<HTMLElement>(null);
-  const loadMoreInFlightRef = useRef(false);
   const loadMoreHandlerRef = useRef<() => Promise<void>>(async () => { });
+  const tracksRef = useRef(tracks);
+  const currentTrackRef = useRef(currentTrack);
+  const requestControllerRef = useRef<TrackFeedRequestController | null>(null);
+
+  useEffect(() => {
+    tracksRef.current = tracks;
+  }, [tracks]);
+
+  useEffect(() => {
+    currentTrackRef.current = currentTrack;
+  }, [currentTrack]);
+
+  function getRequestController(): TrackFeedRequestController {
+    if (!requestControllerRef.current) {
+      requestControllerRef.current = createTrackFeedRequestController();
+    }
+    return requestControllerRef.current;
+  }
+
+  useEffect(() => {
+    const controller = getRequestController();
+    return () => {
+      controller.cancelAll();
+    };
+  }, []);
 
   const getTimestamp = () => {
     return Date.now();
@@ -50,7 +82,9 @@ export default function Home() {
     return () => window.clearTimeout(timer);
   }, []);
 
-  async function loadRecommendations() {
+  async function loadRecommendations(request: TrackRequestHandle) {
+    if (!request.isCurrent()) return;
+
     try {
       setIsLoadingRecommendations(true);
       const searchHistory = JSON.parse(localStorage.getItem("searchHistory") || "[]");
@@ -79,8 +113,8 @@ export default function Home() {
         focusActiveDays === 0 &&
         totalFocusMinutes === 0
       ) {
-        // No history, load default recoammendations
-        await loadDefaultRecommendations();
+        // No history, load default recommendations
+        await loadDefaultRecommendations(request);
         return;
       }
 
@@ -102,9 +136,13 @@ export default function Home() {
           focusActiveDays,
           totalFocusMinutes,
         }),
+        signal: request.signal,
       });
+      if (!request.isCurrent()) return;
 
       const responseText = await res.text();
+      if (!request.isCurrent()) return;
+
       let responseData: { recommendations?: unknown };
       try {
         responseData = JSON.parse(responseText) as { recommendations?: unknown };
@@ -127,25 +165,40 @@ export default function Home() {
 
       // Search for music based on first recommendation
       const firstRecommendation = responseData.recommendations.split(",")[0].trim();
-      await performSearch(firstRecommendation, false);
+      await performSearch(firstRecommendation, false, request);
     } catch (error) {
+      if (!request.isCurrent() || isAbortError(error)) {
+        return;
+      }
       console.error("Error loading recommendations:", error);
-      await loadDefaultRecommendations();
+      await loadDefaultRecommendations(request);
     } finally {
-      setIsLoadingRecommendations(false);
+      if (request.finish()) {
+        setIsLoadingRecommendations(false);
+      }
     }
   }
 
   useEffect(() => {
     if (!hasPerformedSearch && tracks.length === 0) {
+      const controller = getRequestController();
+      const request = controller.startPrimary();
       const timer = window.setTimeout(() => {
-        void loadRecommendations();
+        if (request.isCurrent()) {
+          void loadRecommendations(request);
+        }
       }, 0);
-      return () => window.clearTimeout(timer);
+      return () => {
+        window.clearTimeout(timer);
+        request.cancel();
+      };
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasPerformedSearch, tracks.length]);
 
-  async function loadDefaultRecommendations() {
+  async function loadDefaultRecommendations(request: TrackRequestHandle) {
+    if (!request.isCurrent()) return;
+
     try {
       const userPreferences = JSON.parse(localStorage.getItem("userPreferences") || "{}");
       const workType = userPreferences.workType || "focus";
@@ -162,14 +215,19 @@ export default function Home() {
       const searchQuery = searchQueries[workType.toLowerCase()] || searchQueries["default"];
 
       const res = await fetch(
-        `/api/youtube/search?q=${encodeURIComponent(searchQuery)}`
+        `/api/youtube/search?q=${encodeURIComponent(searchQuery)}`,
+        { signal: request.signal }
       );
-      const { videos, nextPageToken } = (await res.json()) as {
+      if (!request.isCurrent()) return;
+
+      const { videos, nextPageToken: fetchedNextPageToken } = (await res.json()) as {
         videos: VideoResult[];
         nextPageToken?: string;
       };
+      if (!request.isCurrent()) return;
+
       setLastSearchQuery(searchQuery);
-      setNextPageToken(nextPageToken || null);
+      setNextPageToken(fetchedNextPageToken || null);
 
       if (!videos || videos.length === 0) return;
 
@@ -181,9 +239,13 @@ export default function Home() {
           mood: `${workType} focus music`,
           workType,
         }),
+        signal: request.signal,
       });
+      if (!request.isCurrent()) return;
 
       const classifyData = await classifyRes.json();
+      if (!request.isCurrent()) return;
+
       if (classifyData.result) {
         const classified = JSON.parse(classifyData.result);
         const timestamp = getTimestamp();
@@ -203,36 +265,52 @@ export default function Home() {
         }));
         const sorted = withTimestamp.sort((a: Track, b: Track) => (b.focusScore || 0) - (a.focusScore || 0));
         // Only update if tracks actually changed
-        const isSame = tracks.length === sorted.length && tracks.every((t, i) => t.videoId === sorted[i].videoId);
+        const latestTracks = tracksRef.current;
+        const latestCurrentTrack = currentTrackRef.current;
+        const isSame =
+          latestTracks.length === sorted.length &&
+          latestTracks.every((t, i) => t.videoId === sorted[i].videoId);
         if (!isSame) {
           setTracks(sorted);
         }
         // Only set currentTrack if not already set to first result
-        if (!currentTrack || currentTrack.videoId !== sorted[0]?.videoId) {
+        if (!latestCurrentTrack || latestCurrentTrack.videoId !== sorted[0]?.videoId) {
           setCurrentTrack(sorted[0]);
         }
       }
     } catch (error) {
+      if (!request.isCurrent() || isAbortError(error)) {
+        return;
+      }
       console.error("Error loading default recommendations:", error);
-    } finally {
-      setIsLoadingRecommendations(false);
     }
   }
 
-  async function performSearch(query: string, autoPlay: boolean = false) {
+  async function performSearch(
+    query: string,
+    autoPlay: boolean = false,
+    request: TrackRequestHandle
+  ) {
+    if (!request.isCurrent()) return;
+
     try {
       const ytRes = await fetch(
-        `/api/youtube/search?q=${encodeURIComponent(query + " ambient focus music")}`
+        `/api/youtube/search?q=${encodeURIComponent(query + " ambient focus music")}`,
+        { signal: request.signal }
       );
-      const { videos, nextPageToken } = (await ytRes.json()) as {
+      if (!request.isCurrent()) return;
+
+      const { videos, nextPageToken: fetchedNextPageToken } = (await ytRes.json()) as {
         videos: VideoResult[];
         nextPageToken?: string;
       };
+      if (!request.isCurrent()) return;
+
       setLastSearchQuery(`${query} ambient focus music`);
-      setNextPageToken(nextPageToken || null);
+      setNextPageToken(fetchedNextPageToken || null);
 
       if (!Array.isArray(videos) || videos.length === 0) {
-        await loadDefaultRecommendations();
+        await loadDefaultRecommendations(request);
         return;
       }
 
@@ -242,10 +320,14 @@ export default function Home() {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ mood: query, tracks: videos }),
+          signal: request.signal,
         });
+        if (!request.isCurrent()) return;
 
         if (aiRes.ok) {
           const aiData = await aiRes.json();
+          if (!request.isCurrent()) return;
+
           if (aiData.result) {
             const classifiedTracks = JSON.parse(aiData.result);
             const timestamp = getTimestamp();
@@ -267,7 +349,8 @@ export default function Home() {
             setTracks(sorted);
             if (sorted.length > 0) {
               // Only set currentTrack if not already set to first result
-              if (!currentTrack || currentTrack.videoId !== sorted[0]?.videoId) {
+              const latestCurrentTrack = currentTrackRef.current;
+              if (!latestCurrentTrack || latestCurrentTrack.videoId !== sorted[0]?.videoId) {
                 setCurrentTrack(sorted[0]);
                 if (autoPlay) {
                   setIsPlaying(true);
@@ -280,8 +363,13 @@ export default function Home() {
           console.warn(`Classify API returned ${aiRes.status}`);
         }
       } catch (classifyError) {
+        if (!request.isCurrent() || isAbortError(classifyError)) {
+          return;
+        }
         console.warn("Classify API error, using fallback:", classifyError);
       }
+
+      if (!request.isCurrent()) return;
 
       // Fallback: Use raw videos with default focus scores
       const timestamp = getTimestamp();
@@ -293,7 +381,8 @@ export default function Home() {
       setTracks(fallbackTracks);
       if (fallbackTracks.length > 0) {
         // Only set currentTrack if not already set to first result
-        if (!currentTrack || currentTrack.videoId !== fallbackTracks[0]?.videoId) {
+        const latestCurrentTrack = currentTrackRef.current;
+        if (!latestCurrentTrack || latestCurrentTrack.videoId !== fallbackTracks[0]?.videoId) {
           setCurrentTrack(fallbackTracks[0]);
           if (autoPlay) {
             setIsPlaying(true);
@@ -301,8 +390,11 @@ export default function Home() {
         }
       }
     } catch (error) {
+      if (!request.isCurrent() || isAbortError(error)) {
+        return;
+      }
       console.error("Error performing search:", error);
-      await loadDefaultRecommendations();
+      await loadDefaultRecommendations(request);
     }
   }
 
@@ -318,21 +410,31 @@ export default function Home() {
   }
 
   async function handleLoadMore() {
-    if (!lastSearchQuery || !nextPageToken || loadMoreInFlightRef.current) return;
+    if (!lastSearchQuery || !nextPageToken || isSearching) return;
 
-    loadMoreInFlightRef.current = true;
+    const request = getRequestController().startLoadMore();
+    if (!request) return;
+
+    const queryToFetch = lastSearchQuery;
+    const pageTokenToFetch = nextPageToken;
     setIsLoadingMore(true);
 
     try {
       const params = new URLSearchParams({
-        q: lastSearchQuery,
-        pageToken: nextPageToken,
+        q: queryToFetch,
+        pageToken: pageTokenToFetch,
       });
-      const ytRes = await fetch(`/api/youtube/search?${params.toString()}`);
+      const ytRes = await fetch(`/api/youtube/search?${params.toString()}`, {
+        signal: request.signal,
+      });
+      if (!request.isCurrent()) return;
+
       const { videos, nextPageToken: newNextPageToken } = (await ytRes.json()) as {
         videos?: VideoResult[];
         nextPageToken?: string | null;
       };
+      if (!request.isCurrent()) return;
+
       setNextPageToken(newNextPageToken || null);
 
       if (!Array.isArray(videos) || videos.length === 0) {
@@ -356,11 +458,15 @@ export default function Home() {
         const aiRes = await fetch("/api/ai/classify", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ mood: lastSearchQuery, tracks: videos }),
+          body: JSON.stringify({ mood: queryToFetch, tracks: videos }),
+          signal: request.signal,
         });
+        if (!request.isCurrent()) return;
 
         if (aiRes.ok) {
           const aiData = await aiRes.json();
+          if (!request.isCurrent()) return;
+
           if (aiData.result) {
             const classifiedTracks = JSON.parse(aiData.result);
             moreTracks = classifiedTracks.map((track: Track) => ({
@@ -371,36 +477,35 @@ export default function Home() {
           }
         }
       } catch (classifyError) {
+        if (!request.isCurrent() || isAbortError(classifyError)) {
+          return;
+        }
         console.warn("Classify API error, using fallback:", classifyError);
       }
 
-      const seenVideoIds = new Set(tracks.map((track) => track.videoId));
-      const uniqueTracks = moreTracks.filter((track) => {
-        if (seenVideoIds.has(track.videoId)) {
-          return false;
-        }
+      if (!request.isCurrent()) return;
 
-        seenVideoIds.add(track.videoId);
-        return true;
-      });
-
-      setTracks([...tracks, ...uniqueTracks]);
+      setTracks((previousTracks) => mergeUniqueTracks(previousTracks, moreTracks));
     } catch (error) {
+      if (!request.isCurrent() || isAbortError(error)) {
+        return;
+      }
       console.error("Error loading more tracks:", error);
     } finally {
-      loadMoreInFlightRef.current = false;
-      setIsLoadingMore(false);
+      if (request.finish()) {
+        setIsLoadingMore(false);
+      }
     }
   }
 
   useEffect(() => {
     loadMoreHandlerRef.current = handleLoadMore;
-  }, [handleLoadMore]);
+  });
 
 
   useEffect(() => {
     const sentinel = loadMoreSentinelRef.current;
-    if (!sentinel || !nextPageToken) return;
+    if (!sentinel || !nextPageToken || isSearching) return;
 
     const observer = new IntersectionObserver(
       ([entry]) => {
@@ -418,17 +523,32 @@ export default function Home() {
     observer.observe(sentinel);
 
     return () => observer.disconnect();
-  }, [nextPageToken, isLoadingMore, tracks.length]);
+  }, [nextPageToken, isLoadingMore, isSearching, tracks.length]);
 
+
+  function handleSearchStart() {
+    getRequestController().resetFeed();
+    setIsLoadingRecommendations(false);
+    setIsLoadingMore(false);
+    setIsSearching(true);
+  }
+
+  function handleSearchEnd() {
+    setIsSearching(false);
+  }
 
   function handleSearch(classifiedTracks: Track[], metadata?: { query: string; nextPageToken: string | null }) {
+    getRequestController().resetFeed();
+    setIsLoadingRecommendations(false);
+    setIsLoadingMore(false);
     setHasPerformedSearch(true);
     setLastSearchQuery(metadata?.query || null);
     setNextPageToken(metadata?.nextPageToken || null);
     setTracks(classifiedTracks);
     if (classifiedTracks.length > 0) {
       // Only set currentTrack if not already set to first result
-      if (!currentTrack || currentTrack.videoId !== classifiedTracks[0]?.videoId) {
+      const latestCurrentTrack = currentTrackRef.current;
+      if (!latestCurrentTrack || latestCurrentTrack.videoId !== classifiedTracks[0]?.videoId) {
         setCurrentTrack(classifiedTracks[0]);
       }
     }
@@ -451,7 +571,12 @@ export default function Home() {
           </p>
         </section>
 
-        <MusicSearch onSearch={handleSearch} loading={isLoadingRecommendations} />
+        <MusicSearch
+          onSearch={handleSearch}
+          onSearchStart={handleSearchStart}
+          onSearchEnd={handleSearchEnd}
+          loading={isLoadingRecommendations}
+        />
 
         {hasPerformedSearch && (
           <p className="-mt-5 text-xs text-gray-500">

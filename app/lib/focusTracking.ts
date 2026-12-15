@@ -1,7 +1,25 @@
-import { USER_PREFERENCES_UPDATED_EVENT } from "./timer";
+import { USER_PREFERENCES_UPDATED_EVENT, type TimerSessionType } from "./timer";
 import { addFocusActivityMinutes } from "../utils/focusActivity";
 
 export const SECONDS_PER_FOCUS_MINUTE = 60;
+
+export interface TimerFocusState {
+  isRunning: boolean;
+  sessionType: TimerSessionType;
+}
+
+/**
+ * Music playback only logs focus minutes when no Pomodoro timer session is running.
+ * - During a running work session, TimerContext records the completed work session once
+ *   via recordFocusMinutes so focus time is not double-counted.
+ * - During a running break session, neither the timer nor music logs focus time.
+ * - When the timer is idle/stopped, ambient music listening logs focus time normally.
+ */
+export function shouldRecordMusicFocus(
+  timerState?: TimerFocusState | null
+): boolean {
+  return !timerState?.isRunning;
+}
 
 export function recordFocusMinutes(minutes: number, date = new Date()): void {
   if (typeof window === "undefined" || !Number.isFinite(minutes) || minutes <= 0) {
@@ -53,6 +71,7 @@ export function recordFocusMinutes(minutes: number, date = new Date()): void {
 export interface MusicFocusTrackerOptions {
   onSecondsChange: (seconds: number) => void;
   onFocusMinute: (minutes: number) => void;
+  shouldTrackFocus?: () => boolean;
   intervalMs?: number;
 }
 
@@ -60,15 +79,18 @@ export interface MusicFocusTracker {
   start: () => void;
   stop: () => void;
   getSeconds: () => number;
+  getFocusSeconds: () => number;
   isRunning: () => boolean;
 }
 
 export function createMusicFocusTracker({
   onSecondsChange,
   onFocusMinute,
+  shouldTrackFocus = () => true,
   intervalMs = 1000,
 }: MusicFocusTrackerOptions): MusicFocusTracker {
   let totalSeconds = 0;
+  let focusSeconds = 0;
   let intervalId: ReturnType<typeof setInterval> | null = null;
 
   const stop = () => {
@@ -87,8 +109,12 @@ export function createMusicFocusTracker({
       totalSeconds += 1;
       onSecondsChange(totalSeconds);
 
-      if (totalSeconds % SECONDS_PER_FOCUS_MINUTE === 0) {
-        onFocusMinute(1);
+      if (shouldTrackFocus()) {
+        focusSeconds += 1;
+
+        if (focusSeconds % SECONDS_PER_FOCUS_MINUTE === 0) {
+          onFocusMinute(1);
+        }
       }
     }, intervalMs);
   };
@@ -97,6 +123,7 @@ export function createMusicFocusTracker({
     start,
     stop,
     getSeconds: () => totalSeconds,
+    getFocusSeconds: () => focusSeconds,
     isRunning: () => intervalId !== null,
   };
 }

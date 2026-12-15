@@ -3,72 +3,85 @@
 import { useMusic } from "@/app/context/MusicContext";
 import TrackList from "@/app/components/TrackList";
 import TrackPlayer from "@/app/components/TrackPlayer";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import type { Track } from "@/app/types";
+import {
+  getLikedSongsSnapshot,
+  getNextLikedTrack,
+  getServerLikedSongsSnapshot,
+  resolveLikedSongsPlaybackUpdate,
+  subscribeToLikedSongs,
+} from "@/app/lib/likedSongs";
 
 export default function LikedSongsPage() {
-  const { currentTrack, setCurrentTrack, setIsPlaying, setTracks } = useMusic();
-  const [likedSongs, setLikedSongs] =
-    useState<Track[]>([]);
-
-  // Load liked songs from localStorage
-  useEffect(() => {
-    const loadLikedSongs = () => {
-      try {
-        const saved = localStorage.getItem("likedSongs");
-        if (saved) {
-          setLikedSongs(JSON.parse(saved));
-        }
-      } catch (error) {
-        console.error("Error loading liked songs:", error);
-      }
-    };
-
-    loadLikedSongs();
-
-    // Listen for storage changes (when unliking from TrackList)
-    window.addEventListener("storage", loadLikedSongs);
-    window.addEventListener("likedSongsChanged", loadLikedSongs);
-
-    return () => {
-      window.removeEventListener("storage", loadLikedSongs);
-      window.removeEventListener("likedSongsChanged", loadLikedSongs);
-    };
-  }, []);
+  const {
+    currentTrack,
+    tracks,
+    playbackSource,
+    setCurrentTrack,
+    setIsPlaying,
+    setTracks,
+    playNext,
+  } = useMusic();
+  const likedSongs = useSyncExternalStore(
+    subscribeToLikedSongs,
+    getLikedSongsSnapshot,
+    getServerLikedSongsSnapshot
+  );
+  const previousLikedIdsRef = useRef<Set<string> | null>(null);
 
   const handleSelectTrack = (track: Track) => {
+    setTracks(likedSongs, "liked-songs");
     setCurrentTrack(track);
-    setTracks(likedSongs);
     setIsPlaying(true);
   };
 
   const handlePlayNext = () => {
-    if (!currentTrack || likedSongs.length === 0) return;
+    if (playbackSource !== "liked-songs") {
+      playNext();
+      return;
+    }
 
-    const currentIndex = likedSongs.findIndex(
-      (track) => track.videoId === currentTrack.videoId
-    );
-
-    // If current track was removed, clear it
-    if (currentIndex === -1) {
+    const nextTrack = getNextLikedTrack(likedSongs, currentTrack);
+    if (!nextTrack) {
       setCurrentTrack(null);
       return;
     }
 
-    const nextIndex = (currentIndex + 1) % likedSongs.length;
-    setCurrentTrack(likedSongs[nextIndex]);
+    setTracks(likedSongs, "liked-songs");
+    setCurrentTrack(nextTrack);
     setIsPlaying(true);
   };
 
-  // Clear current track if it's no longer in liked songs
+  // Keep Liked Songs playback queue in sync and clear currentTrack only if
+  // the active Liked Songs track was unliked (including the last liked song).
   useEffect(() => {
-    if (currentTrack && likedSongs.length > 0) {
-      const trackExists = likedSongs.some(t => t.videoId === currentTrack.videoId);
-      if (!trackExists) {
-        setCurrentTrack(null);
-      }
+    const action = resolveLikedSongsPlaybackUpdate({
+      playbackSource,
+      currentTrack,
+      currentQueue: tracks,
+      previousLikedIds: previousLikedIdsRef.current,
+      likedSongs,
+    });
+
+    previousLikedIdsRef.current = new Set(
+      likedSongs.map((track) => track.videoId)
+    );
+
+    if (action.type === "clear-current-track") {
+      setTracks(action.nextQueue, "liked-songs");
+      setCurrentTrack(null);
+      return;
     }
-  }, [likedSongs, currentTrack, setCurrentTrack]);
+
+    if (action.type === "sync-queue") {
+      setTracks(action.nextQueue, "liked-songs");
+    }
+  }, [likedSongs, currentTrack, tracks, playbackSource, setTracks, setCurrentTrack]);
+
+  const isCurrentTrackInLikedSongs = Boolean(
+    currentTrack && likedSongs.some((track) => track.videoId === currentTrack.videoId)
+  );
 
   return (
     <main className="min-h-screen bg-black text-white pb-32">
@@ -90,7 +103,9 @@ export default function LikedSongsPage() {
         )}
       </div>
 
-      {currentTrack && <TrackPlayer track={currentTrack} onNext={handlePlayNext} />}
+      {playbackSource === "liked-songs" && isCurrentTrackInLikedSongs && currentTrack && (
+        <TrackPlayer track={currentTrack} onNext={handlePlayNext} />
+      )}
     </main>
   );
 }

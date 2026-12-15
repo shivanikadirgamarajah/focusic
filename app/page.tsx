@@ -7,6 +7,7 @@ import TrackList from "@/app/components/TrackList";
 import { useMusic } from "@/app/context/MusicContext";
 import { Track } from "@/app/types";
 import { pickRandomNextTrack } from "@/app/lib/shuffle";
+import { readLikedSongs } from "@/app/lib/likedSongs";
 
 type UserPreferences = {
   workType?: string;
@@ -55,7 +56,7 @@ export default function Home() {
       const searchHistory = JSON.parse(localStorage.getItem("searchHistory") || "[]");
       const listenHistory = JSON.parse(localStorage.getItem("listenHistory") || "[]");
       const userPreferences = JSON.parse(localStorage.getItem("userPreferences") || "{}");
-      const likedSongs = JSON.parse(localStorage.getItem("likedSongs") || "[]");
+      const likedSongs = readLikedSongs();
       const focusActivity = JSON.parse(localStorage.getItem("focusActivity") || "{}");
       // Number of distinct days with recorded focus activity
       const focusActiveDays = Object.keys(focusActivity).length;

@@ -2,7 +2,12 @@
 
 import { useMusic } from "@/app/context/MusicContext";
 import { useState, useEffect, useRef, useCallback, useSyncExternalStore } from "react";
-import { Track } from "@/app/types";
+import {
+  getLikedSongIdsSnapshot,
+  getServerLikedSongIdsSnapshot,
+  subscribeToLikedSongs,
+  toggleLikedSong,
+} from "@/app/lib/likedSongs";
 import {
   calculateScrubPosition,
   canStartScrubbing,
@@ -18,8 +23,6 @@ import {
   ScrubDragController,
   startProgressPolling,
 } from "@/app/lib/playback";
-
-const likedSongsUpdatedEvent = "focusic:likedSongsUpdated";
 
 type YouTubePlayer = {
   getIframe?: () => HTMLIFrameElement;
@@ -76,34 +79,6 @@ declare global {
   }
 }
 
-function subscribeToLikedSongs(onStoreChange: () => void) {
-  window.addEventListener("storage", onStoreChange);
-  window.addEventListener(likedSongsUpdatedEvent, onStoreChange);
-
-  return () => {
-    window.removeEventListener("storage", onStoreChange);
-    window.removeEventListener(likedSongsUpdatedEvent, onStoreChange);
-  };
-}
-
-function isTrackLiked(videoId?: string) {
-  if (!videoId || typeof window === "undefined") {
-    return false;
-  }
-
-  try {
-    const saved = window.localStorage.getItem("likedSongs");
-    const songs = saved ? (JSON.parse(saved) as Track[]) : [];
-    return songs.some((song) => song.videoId === videoId);
-  } catch {
-    return false;
-  }
-}
-
-function notifyLikedSongsUpdated() {
-  window.dispatchEvent(new Event(likedSongsUpdatedEvent));
-}
-
 export default function PersistentMusicBar() {
   const { currentTrack, tracks, isPlaying, setCurrentTrack, setIsPlaying, playNext } = useMusic();
   const [progress, setProgress] = useState(0);
@@ -112,11 +87,12 @@ export default function PersistentMusicBar() {
   const [duration, setDuration] = useState(0);
   const [isExpanded, setIsExpanded] = useState(false);
   const [isPlayerReady, setIsPlayerReady] = useState(false);
-  const isLiked = useSyncExternalStore(
+  const likedSongIds = useSyncExternalStore(
     subscribeToLikedSongs,
-    () => isTrackLiked(currentTrack?.videoId),
-    () => false
+    getLikedSongIdsSnapshot,
+    getServerLikedSongIdsSnapshot
   );
+  const isLiked = Boolean(currentTrack?.videoId && likedSongIds.has(currentTrack.videoId));
   const [playbackNotice, setPlaybackNotice] = useState<{ videoId: string; message: string } | null>(null);
   const progressBarRef = useRef<HTMLDivElement>(null);
   const playerRef = useRef<YouTubePlayer | null>(null);
@@ -266,24 +242,7 @@ export default function PersistentMusicBar() {
 
   const toggleLike = () => {
     if (!currentTrack) return;
-
-    try {
-      const saved = localStorage.getItem("likedSongs");
-      const likedTracks = saved ? (JSON.parse(saved) as Track[]) : [];
-
-      const index = likedTracks.findIndex((track) => track.videoId === currentTrack.videoId);
-
-      if (index > -1) {
-        likedTracks.splice(index, 1);
-      } else {
-        likedTracks.push(currentTrack);
-      }
-
-      localStorage.setItem("likedSongs", JSON.stringify(likedTracks));
-      notifyLikedSongsUpdated();
-    } catch (error) {
-      console.error("Error toggling like:", error);
-    }
+    toggleLikedSong(currentTrack);
   };
 
   const clearPendingSkipTimeout = useCallback(() => {
@@ -587,7 +546,17 @@ export default function PersistentMusicBar() {
     clearPendingSkipTimeout();
     queuedSkipVideoIdRef.current = null;
 
-    if (!currentTrack?.videoId || !playerRef.current) return;
+    if (!playerRef.current) return;
+
+    if (!currentTrack?.videoId) {
+      try {
+        getPlaybackSyncController().markPlaybackStopped();
+        playerRef.current.stopVideo?.();
+      } catch (e) {
+        console.warn("Stop error:", e);
+      }
+      return;
+    }
 
     if (blockedVideoIdsRef.current.has(currentTrack.videoId)) {
       skipOrStopBlockedTrack(currentTrack.videoId);
@@ -613,7 +582,12 @@ export default function PersistentMusicBar() {
     if (!playerRef.current) return;
 
     const activeVideoId = currentTrackRef.current?.videoId;
-    if (isPlaying && activeVideoId && blockedVideoIdsRef.current.has(activeVideoId)) {
+    if (!activeVideoId) {
+      getPlaybackSyncController().markPlaybackStopped();
+      return;
+    }
+
+    if (isPlaying && blockedVideoIdsRef.current.has(activeVideoId)) {
       if (isPlayingRef.current && queuedSkipVideoIdRef.current === null) {
         skipOrStopBlockedTrack(activeVideoId);
       }

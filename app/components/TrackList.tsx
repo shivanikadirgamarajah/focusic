@@ -1,7 +1,13 @@
 "use client";
 
 import { filterVisibleFocusTracks, Track } from "@/app/types";
-import { useState, useEffect } from "react";
+import { useSyncExternalStore } from "react";
+import {
+  getLikedSongIdsSnapshot,
+  getServerLikedSongIdsSnapshot,
+  subscribeToLikedSongs,
+  toggleLikedSong,
+} from "@/app/lib/likedSongs";
 
 interface TrackListProps {
   tracks: Track[];
@@ -14,54 +20,16 @@ export default function TrackList({
   currentTrack,
   onSelectTrack,
 }: TrackListProps) {
-  const [likedSongs, setLikedSongs] = useState<Set<string>>(new Set());
+  const likedSongs = useSyncExternalStore(
+    subscribeToLikedSongs,
+    getLikedSongIdsSnapshot,
+    getServerLikedSongIdsSnapshot
+  );
   const visibleTracks = filterVisibleFocusTracks(tracks);
-
-  // Load liked songs from localStorage
-  useEffect(() => {
-    void Promise.resolve().then(() => {
-      try {
-        const saved = localStorage.getItem("likedSongs");
-        if (saved) {
-          const songs = JSON.parse(saved) as Track[];
-          setLikedSongs(new Set(songs.map((song) => song.videoId)));
-        }
-      } catch (error) {
-        console.error("Error loading liked songs:", error);
-      }
-    });
-  }, []);
 
   const toggleLike = (e: React.MouseEvent<HTMLButtonElement>, track: Track) => {
     e.stopPropagation();
-
-    try {
-      const saved = localStorage.getItem("likedSongs");
-      const likedTracks = saved ? JSON.parse(saved) as Track[] : [];
-
-      const index = likedTracks.findIndex((likedTrack) => likedTrack.videoId === track.videoId);
-
-      if (index > -1) {
-        // Remove if already liked
-        likedTracks.splice(index, 1);
-        setLikedSongs((prev) => {
-          const updated = new Set(prev);
-          updated.delete(track.videoId);
-          return updated;
-        });
-      } else {
-        // Add if not liked
-        likedTracks.push(track);
-        setLikedSongs((prev) => new Set([...prev, track.videoId]));
-      }
-
-      localStorage.setItem("likedSongs", JSON.stringify(likedTracks));
-      
-      // Dispatch custom event so other components know likes changed
-      window.dispatchEvent(new CustomEvent("likedSongsChanged"));
-    } catch (error) {
-      console.error("Error toggling like:", error);
-    }
+    toggleLikedSong(track);
   };
 
   if (visibleTracks.length === 0) return null;

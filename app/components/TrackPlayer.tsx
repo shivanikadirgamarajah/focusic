@@ -3,6 +3,12 @@
 import { useState, useSyncExternalStore } from "react";
 import { Track } from "@/app/types";
 import { useMusic } from "@/app/context/MusicContext";
+import {
+  getLikedSongIdsSnapshot,
+  getServerLikedSongIdsSnapshot,
+  subscribeToLikedSongs,
+  toggleLikedSong,
+} from "@/app/lib/likedSongs";
 
 interface TrackPlayerProps {
   track: Track;
@@ -16,27 +22,12 @@ export default function TrackPlayer({ track, onNext }: TrackPlayerProps) {
   const isCurrentTrack = currentTrack?.videoId === track.videoId;
   const shouldPlayPreview = isCurrentTrack && isPlaying;
 
-  const isLiked = useSyncExternalStore(
-    (onStoreChange) => {
-      window.addEventListener("likedSongsChanged", onStoreChange);
-      window.addEventListener("focusic:likedSongsUpdated", onStoreChange);
-      return () => {
-        window.removeEventListener("likedSongsChanged", onStoreChange);
-        window.removeEventListener("focusic:likedSongsUpdated", onStoreChange);
-      };
-    },
-    () => {
-      try {
-        const saved = localStorage.getItem("likedSongs");
-        const likedSongs = saved ? (JSON.parse(saved) as Track[]) : [];
-        return likedSongs.some((likedTrack) => likedTrack.videoId === track.videoId);
-      } catch (error) {
-        console.error("Error loading liked songs:", error);
-        return false;
-      }
-    },
-    () => false
+  const likedSongIds = useSyncExternalStore(
+    subscribeToLikedSongs,
+    getLikedSongIdsSnapshot,
+    getServerLikedSongIdsSnapshot
   );
+  const isLiked = likedSongIds.has(track.videoId);
 
   function handlePlayPause() {
     if (isCurrentTrack) {
@@ -48,23 +39,7 @@ export default function TrackPlayer({ track, onNext }: TrackPlayerProps) {
   }
 
   function handleToggleLike() {
-    try {
-      const saved = localStorage.getItem("likedSongs");
-      const likedSongs = saved ? (JSON.parse(saved) as Track[]) : [];
-      const existingIndex = likedSongs.findIndex((likedTrack) => likedTrack.videoId === track.videoId);
-
-      if (existingIndex > -1) {
-        likedSongs.splice(existingIndex, 1);
-      } else {
-        likedSongs.push(track);
-      }
-
-      localStorage.setItem("likedSongs", JSON.stringify(likedSongs));
-      window.dispatchEvent(new CustomEvent("likedSongsChanged"));
-      window.dispatchEvent(new Event("focusic:likedSongsUpdated"));
-    } catch (error) {
-      console.error("Error toggling like:", error);
-    }
+    toggleLikedSong(track);
   }
 
   return (

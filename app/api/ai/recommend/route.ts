@@ -1,10 +1,5 @@
-
 import Groq from "groq-sdk";
 import { NextResponse } from "next/server";
-
-const groq = new Groq({
-  apiKey: process.env.GROQ_API_KEY!,
-});
 
 const DEFAULT_RECOMMENDATIONS =
   "ambient focus music, lofi beats, study music, background music";
@@ -76,6 +71,16 @@ export async function POST(req: Request) {
         recommendations: DEFAULT_RECOMMENDATIONS,
       });
     }
+
+    const apiKey = process.env.GROQ_API_KEY?.trim();
+    if (!apiKey) {
+      console.error("GROQ_API_KEY is not set; using default recommendations");
+      return NextResponse.json({
+        recommendations: DEFAULT_RECOMMENDATIONS,
+      });
+    }
+
+    const groq = new Groq({ apiKey });
 
     const prompt = `
 You are an AI music recommendation engine for Focusic,

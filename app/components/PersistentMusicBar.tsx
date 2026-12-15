@@ -703,12 +703,10 @@ export default function PersistentMusicBar() {
       );
       if (!position) return;
 
-      playerRef.current?.seekTo?.(position.seekTime);
-      const seekTime = (percentage / 100) * duration;
       if (isPlayingRef.current) {
         getPlaybackSyncController().markPlaybackTransition();
       }
-      playerRef.current.seekTo?.(seekTime);
+      playerRef.current?.seekTo?.(position.seekTime);
 
       setElapsedTime(position.elapsedTime);
       setProgress(position.percentage);
@@ -740,31 +738,11 @@ export default function PersistentMusicBar() {
           durationRef.current
         );
         if (!position) return;
-  useEffect(() => {
-    if (!isDragging || !playerRef.current || !duration) return;
-
-    const handleMouseMove = (e: MouseEvent) => {
-      if (!progressBarRef.current || !playerRef.current) return;
-
-      const rect = progressBarRef.current.getBoundingClientRect();
-      const moveX = e.clientX - rect.left;
-      const percentage = Math.max(0, Math.min(100, (moveX / rect.width) * 100));
-
-      const seekTime = (percentage / 100) * duration;
-      try {
-        if (isPlayingRef.current) {
-          getPlaybackSyncController().markPlaybackTransition();
-        }
-        playerRef.current.seekTo?.(seekTime);
-      } catch (error) {
-        console.warn("Seek during drag error:", error);
-      }
-
-      setElapsedTime(Math.floor(seekTime));
-      setProgress(percentage);
-    };
 
         try {
+          if (isPlayingRef.current) {
+            getPlaybackSyncController().markPlaybackTransition();
+          }
           playerRef.current.seekTo?.(position.seekTime);
         } catch (error) {
           console.warn("Seek during drag error:", error);
@@ -780,11 +758,6 @@ export default function PersistentMusicBar() {
       e.preventDefault();
     }
   };
-    return () => {
-      window.removeEventListener("mousemove", handleMouseMove);
-      window.removeEventListener("mouseup", handleMouseUp);
-    };
-  }, [isDragging, duration, getPlaybackSyncController]);
 
   if (!currentTrack) return null;
 

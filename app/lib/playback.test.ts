@@ -699,6 +699,9 @@ describe("Playback embed-blocked helpers", () => {
         dispatch("mouseup");
         expect(draggingStates).toEqual([true, true, false]);
       });
+    });
+  });
+
   describe("readPlaybackProgress", () => {
     it("returns null when player is missing or methods are unavailable", () => {
       expect(readPlaybackProgress(null)).toBeNull();

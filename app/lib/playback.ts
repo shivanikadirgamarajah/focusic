@@ -299,6 +299,9 @@ export function createScrubDragController(): ScrubDragController {
     start,
     cancel: endDrag,
     isDragging: () => dragging,
+  };
+}
+
 export interface PlaybackProgressPlayer {
   getCurrentTime?: () => number;
   getDuration?: () => number;

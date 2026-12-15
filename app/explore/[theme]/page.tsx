@@ -7,9 +7,9 @@ import TrackPlayer from "@/app/components/TrackPlayer";
 import TrackList from "@/app/components/TrackList";
 import LoadingSpinner from "@/app/components/LoadingSpinner";
 import { useMusic } from "@/app/context/MusicContext";
-import { Track } from "@/app/types";
+import { createFallbackTracks, FallbackVideo, Track } from "@/app/types";
 
-type YoutubeVideo = Pick<Track, "videoId" | "title" | "channel" | "thumbnail" | "duration">;
+type YoutubeVideo = FallbackVideo;
 
 type YoutubeSearchResponse = {
   videos?: YoutubeVideo[];
@@ -153,15 +153,10 @@ export default function ThemePage() {
     } catch (classifyError) {
       console.warn("Classify API error, using fallback:", classifyError);
       const timestamp = getTimestamp();
-      const fallbackTracks = videos.map((video, index) => ({
-        ...video,
-        focusScore: 7 - (index * 0.5),
-        genre: "ambient",
+      const fallbackTracks = createFallbackTracks(videos, {
         reason: fallbackReason,
-        bestFor: "focus",
-        duration: video.duration || "0:00",
         timestamp,
-      }));
+      });
 
       return {
         tracks: fallbackTracks,

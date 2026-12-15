@@ -5,7 +5,7 @@ import MusicSearch from "@/app/components/MusicSearch";
 import TrackPlayer from "@/app/components/TrackPlayer";
 import TrackList from "@/app/components/TrackList";
 import { useMusic } from "@/app/context/MusicContext";
-import { Track } from "@/app/types";
+import { createFallbackTracks, FallbackVideo, Track } from "@/app/types";
 import { pickRandomNextTrack } from "@/app/lib/shuffle";
 import { readLikedSongs } from "@/app/lib/likedSongs";
 
@@ -16,7 +16,7 @@ type UserPreferences = {
   totalFocusTime?: number;
 };
 
-type VideoResult = Pick<Track, "videoId" | "title" | "channel" | "thumbnail" | "duration">;
+type VideoResult = FallbackVideo;
 
 export default function Home() {
   const { tracks, currentTrack, setTracks, setCurrentTrack, setIsPlaying } = useMusic();
@@ -285,15 +285,10 @@ export default function Home() {
 
       // Fallback: Use raw videos with default focus scores
       const timestamp = getTimestamp();
-      const fallbackTracks = videos.map((video, index) => ({
-        ...video,
-        focusScore: 7 - (index * 0.5),
-        genre: "ambient",
+      const fallbackTracks = createFallbackTracks(videos, {
         reason: "From search results",
-        bestFor: "focus",
-        duration: video.duration || "0:00",
         timestamp,
-      }));
+      });
 
       setTracks(fallbackTracks);
       if (fallbackTracks.length > 0) {
@@ -334,7 +329,10 @@ export default function Home() {
         pageToken: nextPageToken,
       });
       const ytRes = await fetch(`/api/youtube/search?${params.toString()}`);
-      const { videos, nextPageToken: newNextPageToken } = await ytRes.json();
+      const { videos, nextPageToken: newNextPageToken } = (await ytRes.json()) as {
+        videos?: VideoResult[];
+        nextPageToken?: string | null;
+      };
       setNextPageToken(newNextPageToken || null);
 
       if (!Array.isArray(videos) || videos.length === 0) {
@@ -349,15 +347,10 @@ export default function Home() {
         }
       });
 
-      let moreTracks: Track[] = videos.map((video, index) => ({
-        ...video,
-        focusScore: Math.max(7, 8 - index * 0.2),
-        genre: "ambient",
+      let moreTracks: Track[] = createFallbackTracks(videos, {
         reason: "From additional search results",
-        bestFor: "focus",
-        duration: video.duration || "0:00",
         timestamp,
-      }));
+      });
 
       try {
         const aiRes = await fetch("/api/ai/classify", {

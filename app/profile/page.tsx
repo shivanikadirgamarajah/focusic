@@ -3,27 +3,15 @@
 import { useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import ActivityCalendar from "@/app/components/ActivityCalendar";
-import { UserPreferences } from "@/app/components/Onboarding";
+import {
+  parseStoredUserPreferences,
+  type UserPreferences,
+} from "@/app/lib/onboarding";
+import { USER_PREFERENCES_UPDATED_EVENT } from "@/app/lib/timer";
 
-const preferencesUpdatedEvent = "focusic:userPreferencesUpdated";
 let cachedPreferencesJson: string | null = null;
 let cachedPreferences: UserPreferences | null = null;
 const workTypes = ["Coding", "Studying", "Writing", "Design", "Other"];
-
-function isUserPreferences(value: unknown): value is UserPreferences {
-  if (!value || typeof value !== "object") {
-    return false;
-  }
-
-  const preferences = value as Partial<UserPreferences>;
-  return (
-    preferences.completed === true &&
-    typeof preferences.name === "string" &&
-    preferences.name.trim().length > 0 &&
-    typeof preferences.workType === "string" &&
-    preferences.workType.trim().length > 0
-  );
-}
 
 function readStoredPreferences(): UserPreferences | null {
   if (typeof window === "undefined") {
@@ -41,20 +29,11 @@ function readStoredPreferences(): UserPreferences | null {
     return cachedPreferences;
   }
 
-  try {
-    const parsed = JSON.parse(saved);
-    if (isUserPreferences(parsed)) {
-      cachedPreferencesJson = saved;
-      cachedPreferences = {
-        ...parsed,
-        focusLength: typeof parsed.focusLength === "number" ? parsed.focusLength : 25,
-        breakLength: typeof parsed.breakLength === "number" ? parsed.breakLength : 5,
-        totalFocusTime: typeof parsed.totalFocusTime === "number" ? parsed.totalFocusTime : 0,
-      };
-      return cachedPreferences;
-    }
-  } catch {
-    // Fall through and clear the unusable value below.
+  const parsed = parseStoredUserPreferences(saved);
+  if (parsed) {
+    cachedPreferencesJson = saved;
+    cachedPreferences = parsed;
+    return cachedPreferences;
   }
 
   window.localStorage.removeItem("userPreferences");
@@ -69,16 +48,16 @@ function subscribeToStoredPreferences(onStoreChange: () => void) {
   }
 
   window.addEventListener("storage", onStoreChange);
-  window.addEventListener(preferencesUpdatedEvent, onStoreChange);
+  window.addEventListener(USER_PREFERENCES_UPDATED_EVENT, onStoreChange);
 
   return () => {
     window.removeEventListener("storage", onStoreChange);
-    window.removeEventListener(preferencesUpdatedEvent, onStoreChange);
+    window.removeEventListener(USER_PREFERENCES_UPDATED_EVENT, onStoreChange);
   };
 }
 
 function notifyPreferencesUpdated() {
-  window.dispatchEvent(new Event(preferencesUpdatedEvent));
+  window.dispatchEvent(new Event(USER_PREFERENCES_UPDATED_EVENT));
 }
 
 export default function ProfilePage() {

@@ -15,6 +15,7 @@ import {
   type TrackFeedRequestController,
   type TrackRequestHandle,
 } from "@/app/lib/trackRequests";
+import { decodeThemeParam, resolveExploreTheme } from "@/app/lib/exploreThemes";
 
 type YoutubeVideo = FallbackVideo;
 
@@ -25,60 +26,17 @@ type YoutubeSearchResponse = {
   details?: string;
 };
 
-const themeDescriptions: Record<string, string> = {
-  rain: "relaxing rain sounds and rainfall ambience",
-  minecraft: "minecraft soundtrack and peaceful gaming music",
-  airplane: "airplane cabin and flight sounds",
-  nature: "nature sounds forest birds and outdoor ambience",
-  liminal: "liminal spaces and eerie ambient music",
-  lofi: "lofi hip hop beats and chillhop music",
-  fantasy: "fantasy adventure magical music",
-  paris: "parisian cafe and french music",
-  medieval: "medieval tavern and fantasy realm music",
-  Oneheart: "Oneheart",
-  dramatic: "intense dramatic orchestral and cinematic music",
-  mario: "super mario and retro game music",
-  
-};
-
-const themeColors: Record<string, string> = {
-  rain: "from-slate-900 to-slate-800",
-  minecraft: "from-green-900 to-green-800",
-  airplane: "from-sky-900 to-sky-800",
-  nature: "from-emerald-900 to-emerald-800",
-  liminal: "from-gray-900 to-gray-800",
-  lofi: "from-pink-900 to-pink-800",
-  fantasy: "from-purple-900 to-purple-800",
-  paris: "from-rose-900 to-rose-800",
-  medieval: "from-amber-900 to-amber-800",
-  oneheart: "from-indigo-900 to-indigo-800",
-  dramatic: "from-red-900 to-red-800",
-  mario: "from-red-900 to-red-800",
-};
-
-const headingColors: Record<string, string> = {
-  rain: "from-amber-400 to-orange-400",
-  minecraft: "from-pink-400 to-rose-400",
-  airplane: "from-orange-400 to-amber-400",
-  nature: "from-pink-400 to-fuchsia-400",
-  fantasy: "from-yellow-300 to-lime-400",
-  paris: "from-teal-400 to-cyan-400",
-  medieval: "from-blue-400 to-indigo-400",
-  oneheart: "from-yellow-400 to-orange-400",
-  dramatic: "from-cyan-400 to-teal-400",
-  mario: "from-cyan-400 to-blue-400",
-};
-
 export default function ThemePage() {
   const params = useParams();
-  const theme = decodeURIComponent(params.theme as string);
+  const theme = decodeThemeParam(params?.theme);
+  const resolvedTheme = resolveExploreTheme(theme);
   const { tracks, currentTrack, setTracks, setCurrentTrack, setIsPlaying } = useMusic();
   const [isLoading, setIsLoading] = useState(true);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [pagination, setPagination] = useState<{
-    theme: string;
+    theme: string | null;
     nextPageToken: string | null;
-  }>({ theme: "", nextPageToken: null });
+  }>({ theme: null, nextPageToken: null });
   const [error, setError] = useState<string | null>(null);
   const loadMoreSentinelRef = useRef<HTMLElement>(null);
   const loadMoreHandlerRef = useRef<() => Promise<void>>(async () => {});
@@ -86,7 +44,8 @@ export default function ThemePage() {
   const currentTrackRef = useRef(currentTrack);
   const requestControllerRef = useRef<TrackFeedRequestController | null>(null);
 
-  const nextPageToken = pagination.theme === theme ? pagination.nextPageToken : null;
+  const nextPageToken =
+    pagination.theme === resolvedTheme.key ? pagination.nextPageToken : null;
 
   useEffect(() => {
     tracksRef.current = tracks;
@@ -209,6 +168,7 @@ export default function ThemePage() {
   async function handleSearch(
     requestedTheme: string,
     query: string,
+    mood: string,
     request: TrackRequestHandle
   ) {
     if (!request.isCurrent()) return;
@@ -235,7 +195,7 @@ export default function ThemePage() {
 
       const { tracks: themeTracks, usedFallback } = await classifyOrFallback(
         videos,
-        requestedTheme,
+        mood,
         "From theme search results",
         request.signal
       );
@@ -277,11 +237,15 @@ export default function ThemePage() {
   useEffect(() => {
     const controller = getRequestController();
     const request = controller.startPrimary();
-    const description = themeDescriptions[theme] || theme;
 
     void Promise.resolve().then(() => {
       if (request.isCurrent()) {
-        void handleSearch(theme, description, request);
+        void handleSearch(
+          resolvedTheme.key,
+          resolvedTheme.query,
+          resolvedTheme.title,
+          request
+        );
       }
     });
 
@@ -289,7 +253,7 @@ export default function ThemePage() {
       controller.cancelAll();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [theme]);
+  }, [resolvedTheme.key, resolvedTheme.query, resolvedTheme.title]);
 
   async function handleLoadMore() {
     if (!nextPageToken) return;
@@ -297,21 +261,22 @@ export default function ThemePage() {
     const request = getRequestController().startLoadMore();
     if (!request) return;
 
-    const activeTheme = theme;
+    const activeThemeKey = resolvedTheme.key;
+    const activeThemeQuery = resolvedTheme.query;
+    const activeThemeMood = resolvedTheme.title;
     const pageToken = nextPageToken;
     setIsLoadingMore(true);
     setError(null);
 
     try {
-      const description = themeDescriptions[activeTheme] || activeTheme;
       const { videos, nextPageToken: newNextPageToken } = await fetchThemeVideos(
-        description,
+        activeThemeQuery,
         pageToken,
         request.signal
       );
       if (!request.isCurrent()) return;
 
-      setPagination({ theme: activeTheme, nextPageToken: newNextPageToken });
+      setPagination({ theme: activeThemeKey, nextPageToken: newNextPageToken });
 
       if (videos.length === 0) {
         return;
@@ -319,7 +284,7 @@ export default function ThemePage() {
 
       const { tracks: moreTracks, usedFallback } = await classifyOrFallback(
         videos,
-        activeTheme,
+        activeThemeMood,
         "From additional theme search results",
         request.signal
       );
@@ -379,7 +344,7 @@ export default function ThemePage() {
   }
 
   return (
-    <main className={`min-h-screen text-white flex-1 flex flex-col bg-gradient-to-b ${themeColors[theme.toLowerCase()] || "from-gray-900 to-gray-800"}`}>
+    <main className={`min-h-screen text-white flex-1 flex flex-col bg-gradient-to-b ${resolvedTheme.bgGradient}`}>
       {isLoading ? (
         <LoadingSpinner />
       ) : (
@@ -387,7 +352,7 @@ export default function ThemePage() {
           <div className="mx-auto max-w-3xl space-y-8 px-8 py-12 flex-1 w-full">
             <div className="flex items-center justify-between">
               <div>
-                <h2 className={`text-5xl font-black bg-clip-text text-transparent bg-gradient-to-r ${headingColors[theme.toLowerCase()] || "from-blue-400 to-purple-400"} capitalize`}>{theme} Ambience</h2>
+                <h2 className={`text-5xl font-black bg-clip-text text-transparent bg-gradient-to-r ${resolvedTheme.headingGradient} capitalize`}>{resolvedTheme.title} Ambience</h2>
                 <p className="text-gray-400 mt-2">Curated tracks to enhance your focus</p>
               </div>
               <Link

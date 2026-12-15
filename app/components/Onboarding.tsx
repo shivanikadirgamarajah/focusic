@@ -2,18 +2,19 @@
 
 import { useState } from "react";
 import { USER_PREFERENCES_UPDATED_EVENT } from "@/app/lib/timer";
+import {
+  ONBOARDING_STEPS,
+  TOTAL_ONBOARDING_STEPS,
+  buildOnboardingPreferences,
+  canAdvanceOnboardingStep,
+  getOnboardingActionLabel,
+  type UserPreferences,
+} from "@/app/lib/onboarding";
+
+export type { UserPreferences };
 
 interface OnboardingProps {
   onComplete: (preferences: UserPreferences) => void;
-}
-
-export interface UserPreferences {
-  name: string;
-  workType: string;
-  focusLength: number;
-  breakLength: number;
-  totalFocusTime: number;
-  completed: boolean;
 }
 
 export default function Onboarding({ onComplete }: OnboardingProps) {
@@ -24,17 +25,22 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
   const [breakLength, setBreakLength] = useState(5);
 
   function handleNext() {
-    if (step < 4) {
+    if (!canAdvanceOnboardingStep(step, name, workType)) {
+      return;
+    }
+
+    if (step < TOTAL_ONBOARDING_STEPS) {
       setStep(step + 1);
     } else {
-      const preferences: UserPreferences = {
+      const preferences = buildOnboardingPreferences({
         name,
         workType,
         focusLength,
         breakLength,
-        totalFocusTime: 0,
-        completed: true,
-      };
+      });
+      if (!preferences) {
+        return;
+      }
       localStorage.setItem("userPreferences", JSON.stringify(preferences));
       window.dispatchEvent(new Event(USER_PREFERENCES_UPDATED_EVENT));
       onComplete(preferences);
@@ -150,20 +156,20 @@ export default function Onboarding({ onComplete }: OnboardingProps) {
           )}
           <button
             onClick={handleNext}
-            disabled={(step === 1 && !name) || (step === 2 && !workType)}
+            disabled={!canAdvanceOnboardingStep(step, name, workType)}
             className="flex-1 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed px-4 py-2 font-semibold text-white transition"
           >
-            {step === 5 ? "Get Started 🚀" : "Next →"}
+            {getOnboardingActionLabel(step)}
           </button>
         </div>
 
         {/* Progress */}
         <div className="mt-6 flex gap-2 justify-center">
-          {[1, 2, 3, 4, 5].map((s) => (
+          {ONBOARDING_STEPS.map((s) => (
             <div
               key={s}
-              className={`h-2 w-2 rounded-full transition ${
-                s <= step ? "bg-blue-500 w-6" : "bg-gray-700"
+              className={`h-2 rounded-full transition ${
+                s <= step ? "bg-blue-500 w-6" : "bg-gray-700 w-2"
               }`}
             />
           ))}

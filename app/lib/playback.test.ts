@@ -11,6 +11,7 @@ import {
   EMBED_BLOCKED_SKIPPING_NOTICE,
   findNextTrack,
   findNextUnblockedTrack,
+  formatPlaybackTime,
   getReadyPlayer,
   isEmbedBlockedError,
   PlaybackProgressPlayer,
@@ -1807,6 +1808,31 @@ describe("Playback embed-blocked helpers", () => {
         ).toBe("blocked");
         expect(onBlockedTrack).toHaveBeenCalledTimes(1);
       });
+    });
+  });
+
+  describe("formatPlaybackTime", () => {
+    it("formats durations under 1 hour as M:SS", () => {
+      expect(formatPlaybackTime(0)).toBe("0:00");
+      expect(formatPlaybackTime(5)).toBe("0:05");
+      expect(formatPlaybackTime(59)).toBe("0:59");
+      expect(formatPlaybackTime(60)).toBe("1:00");
+      expect(formatPlaybackTime(65.8)).toBe("1:05");
+      expect(formatPlaybackTime(3599)).toBe("59:59");
+    });
+
+    it("formats durations of 1 hour or more as H:MM:SS", () => {
+      expect(formatPlaybackTime(3600)).toBe("1:00:00");
+      expect(formatPlaybackTime(3605)).toBe("1:00:05");
+      expect(formatPlaybackTime(3665)).toBe("1:01:05");
+      expect(formatPlaybackTime(36000)).toBe("10:00:00");
+      expect(formatPlaybackTime(93784)).toBe("26:03:04");
+    });
+
+    it("falls back to 0:00 for non-positive or non-finite values", () => {
+      expect(formatPlaybackTime(-10)).toBe("0:00");
+      expect(formatPlaybackTime(Number.NaN)).toBe("0:00");
+      expect(formatPlaybackTime(Number.POSITIVE_INFINITY)).toBe("0:00");
     });
   });
 });

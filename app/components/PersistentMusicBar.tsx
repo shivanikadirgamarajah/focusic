@@ -16,6 +16,7 @@ import {
   createPlayerInitController,
   createScrubDragController,
   findNextTrack,
+  formatPlaybackTime,
   getReadyPlayer,
   isEmbedBlockedError,
   PlaybackStateSyncController,
@@ -747,11 +748,6 @@ export default function PersistentMusicBar() {
     };
   }, [cancelActiveScrub, cancelPendingPlayerInit, clearPendingSkipTimeout, updatePlayerReady]);
 
-  const formatTime = (seconds: number) => {
-    const mins = Math.floor(seconds / 60);
-    const secs = seconds % 60;
-    return `${mins}:${secs.toString().padStart(2, "0")}`;
-  };
   const currentPlaybackNotice =
     playbackNotice?.videoId === currentTrack?.videoId ? playbackNotice?.message ?? "" : "";
 
@@ -893,7 +889,7 @@ export default function PersistentMusicBar() {
             <p className="font-semibold text-white truncate">{currentTrack.title}</p>
             <p className="text-sm text-gray-400">{currentTrack.channel}</p>
             <p className="text-xs text-gray-500 mt-1">
-              {currentPlaybackNotice || formatTime(elapsedTime)}
+              {currentPlaybackNotice || formatPlaybackTime(elapsedTime)}
             </p>
           </div>
 

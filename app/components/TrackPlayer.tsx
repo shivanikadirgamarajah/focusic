@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useSyncExternalStore } from "react";
+import { useState, useSyncExternalStore, type MouseEvent } from "react";
 import { Track } from "@/app/types";
 import { useMusic } from "@/app/context/MusicContext";
 import {
@@ -9,6 +9,21 @@ import {
   subscribeToLikedSongs,
   toggleLikedSong,
 } from "@/app/lib/likedSongs";
+
+function subscribeToFullscreen(callback: () => void) {
+  document.addEventListener("fullscreenchange", callback);
+  return () => {
+    document.removeEventListener("fullscreenchange", callback);
+  };
+}
+
+function getFullscreenSnapshot() {
+  return Boolean(document.fullscreenElement);
+}
+
+function getServerFullscreenSnapshot() {
+  return false;
+}
 
 interface TrackPlayerProps {
   track: Track;
@@ -33,6 +48,11 @@ export default function TrackPlayer({
     getServerLikedSongIdsSnapshot
   );
   const isLiked = likedSongIds.has(track.videoId);
+  const isFullscreen = useSyncExternalStore(
+    subscribeToFullscreen,
+    getFullscreenSnapshot,
+    getServerFullscreenSnapshot
+  );
 
   function handlePlayPause() {
     if (isCurrentTrack) {
@@ -47,6 +67,24 @@ export default function TrackPlayer({
     toggleLikedSong(track);
   }
 
+  async function handleToggleFullscreen(e: MouseEvent<HTMLButtonElement>) {
+    e.stopPropagation();
+
+    if (!isCurrentTrack) {
+      setCurrentTrack(track);
+    }
+
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await document.documentElement.requestFullscreen();
+      }
+    } catch (error) {
+      console.error("Fullscreen failed:", error);
+    }
+  }
+
   return (
     <section className="space-y-4">
       <h2 className="text-2xl font-bold">{track.title}</h2>
@@ -55,7 +93,20 @@ export default function TrackPlayer({
         id="focusic-video-slot"
         className="relative aspect-video min-h-[200px] w-full bg-black rounded-lg overflow-hidden cursor-pointer"
         onClick={handlePlayPause}
-      />
+      >
+        {!isFullscreen && (
+          <button
+            type="button"
+            onClick={handleToggleFullscreen}
+            className="absolute bottom-3 right-3 z-[91] cursor-pointer rounded-lg bg-black/60 px-3 py-1.5 text-white backdrop-blur-sm transition hover:bg-black/80"
+            title="Expand player"
+            aria-label="Expand player"
+            aria-expanded={isFullscreen}
+          >
+            <span aria-hidden="true">⛶</span>
+          </button>
+        )}
+      </div>
       <div className="flex gap-3">
         <button
           onClick={handlePlayPause}

@@ -100,6 +100,7 @@ export default function PersistentMusicBar() {
   });
   const [isDragging, setIsDragging] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
+  const [isIdle, setIsIdle] = useState(false);
   const [isPlayerReady, setIsPlayerReady] = useState(false);
   const activeVideoId = currentTrack?.videoId ?? null;
   const isCurrentTrackProgress = playbackProgress.videoId === activeVideoId;
@@ -176,6 +177,25 @@ export default function PersistentMusicBar() {
       document.removeEventListener("fullscreenchange", handleFullscreenChange);
     };
   }, []);
+
+  useEffect(() => {
+    if (!effectiveExpanded) return;
+
+    let idleTimeout: number;
+    const resetIdleTimeout = () => {
+      setIsIdle(false);
+      window.clearTimeout(idleTimeout);
+      idleTimeout = window.setTimeout(() => setIsIdle(true), 10_000);
+    };
+
+    resetIdleTimeout();
+    window.addEventListener("mousemove", resetIdleTimeout);
+
+    return () => {
+      window.clearTimeout(idleTimeout);
+      window.removeEventListener("mousemove", resetIdleTimeout);
+    };
+  }, [effectiveExpanded]);
 
   // Keep refs in sync with context callbacks
   useEffect(() => {
@@ -821,7 +841,10 @@ export default function PersistentMusicBar() {
 
   return (
     <div
-      className={`fixed bottom-0 left-0 right-0 z-[100] ${effectiveExpanded
+      className={`fixed bottom-0 left-0 right-0 z-[100] transition-opacity duration-300 ${effectiveExpanded && isIdle
+        ? "invisible opacity-0 pointer-events-none"
+        : "visible opacity-100"
+        } ${effectiveExpanded
         ? "bg-gray-950/10 backdrop-blur-sm"
         : "bg-gray-900"
         }`}

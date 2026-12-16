@@ -347,6 +347,11 @@ export default function PersistentMusicBar() {
     toggleLikedSong(currentTrack);
   };
 
+  const togglePlayback = () => {
+    initializePlayer();
+    requestPlayback(!isPlaying);
+  };
+
   const clearPendingSkipTimeout = useCallback(() => {
     if (skipTimeoutRef.current !== null) {
       window.clearTimeout(skipTimeoutRef.current);
@@ -836,15 +841,24 @@ export default function PersistentMusicBar() {
   const canSkipToNextTrack = findNextTrack(tracks, currentTrack.videoId) !== null;
 
   return (
-    <div
-      className={`fixed bottom-0 left-0 right-0 z-[100] transition-opacity duration-300 ${effectiveExpanded && isIdle
-        ? "invisible opacity-0 pointer-events-none"
-        : "visible opacity-100"
-        } ${effectiveExpanded
-        ? "bg-gray-950/10 backdrop-blur-sm"
-        : "bg-gray-900"
-        }`}
-    >
+    <>
+      {effectiveExpanded && (
+        <button
+          type="button"
+          onClick={togglePlayback}
+          aria-label={isPlaying ? "Pause playback" : "Play playback"}
+          className="fixed inset-0 z-[95] cursor-pointer border-0 bg-transparent p-0 focus:outline-none"
+        />
+      )}
+      <div
+        className={`fixed bottom-0 left-0 right-0 z-[100] transition-opacity duration-300 ${effectiveExpanded && isIdle
+          ? "invisible opacity-0 pointer-events-none"
+          : "visible opacity-100"
+          } ${effectiveExpanded
+          ? "bg-gray-950/10 backdrop-blur-sm"
+          : "bg-gray-900"
+          }`}
+      >
       <div
         ref={progressBarRef}
         onClick={handleProgressClick}
@@ -925,10 +939,7 @@ export default function PersistentMusicBar() {
             </button>
 
             <button
-              onClick={() => {
-                initializePlayer();
-                requestPlayback(!isPlaying);
-              }}
+              onClick={togglePlayback}
               className="px-4 py-2 bg-green-600 hover:bg-green-700 rounded-lg font-semibold transition"
             >
 
@@ -955,6 +966,7 @@ export default function PersistentMusicBar() {
           </div>
         </div>
       </div>
-    </div>
+      </div>
+    </>
   );
 }

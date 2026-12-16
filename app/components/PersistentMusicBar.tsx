@@ -889,7 +889,7 @@ export default function PersistentMusicBar() {
             <p className="font-semibold text-white truncate">{currentTrack.title}</p>
             <p className="text-sm text-gray-400">{currentTrack.channel}</p>
             <p className="text-xs text-gray-500 mt-1">
-              {currentPlaybackNotice || formatPlaybackTime(elapsedTime)}
+              {currentPlaybackNotice || formatPlaybackTime(elapsedTime, currentTrack.duration)}
             </p>
           </div>
 

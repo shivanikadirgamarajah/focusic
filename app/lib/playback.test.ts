@@ -14,6 +14,7 @@ import {
   formatPlaybackTime,
   getReadyPlayer,
   isEmbedBlockedError,
+  isLiveTrackDuration,
   PlaybackProgressPlayer,
   PlaybackProgressSnapshot,
   readPlaybackProgress,
@@ -1833,6 +1834,18 @@ describe("Playback embed-blocked helpers", () => {
       expect(formatPlaybackTime(-10)).toBe("0:00");
       expect(formatPlaybackTime(Number.NaN)).toBe("0:00");
       expect(formatPlaybackTime(Number.POSITIVE_INFINITY)).toBe("0:00");
+    });
+
+    it("returns LIVE for livestream tracks regardless of elapsed time", () => {
+      expect(isLiveTrackDuration("LIVE")).toBe(true);
+      expect(isLiveTrackDuration(" live ")).toBe(true);
+      expect(isLiveTrackDuration("10:00:00")).toBe(false);
+      expect(isLiveTrackDuration(undefined)).toBe(false);
+
+      expect(formatPlaybackTime(0, "LIVE")).toBe("LIVE");
+      expect(formatPlaybackTime(45832190, "LIVE")).toBe("LIVE");
+      expect(formatPlaybackTime(125, "live")).toBe("LIVE");
+      expect(formatPlaybackTime(3665, "2:00:00")).toBe("1:01:05");
     });
   });
 });

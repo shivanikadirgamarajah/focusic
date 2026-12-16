@@ -385,7 +385,20 @@ export function readPlaybackProgress(
   }
 }
 
-export function formatPlaybackTime(seconds: number): string {
+export function isLiveTrackDuration(
+  duration: string | null | undefined
+): boolean {
+  return duration?.trim().toUpperCase() === "LIVE";
+}
+
+export function formatPlaybackTime(
+  seconds: number,
+  trackDuration?: string | null
+): string {
+  if (isLiveTrackDuration(trackDuration)) {
+    return "LIVE";
+  }
+
   if (!Number.isFinite(seconds) || seconds <= 0) {
     return "0:00";
   }

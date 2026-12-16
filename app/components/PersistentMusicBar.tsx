@@ -185,7 +185,7 @@ export default function PersistentMusicBar() {
     const resetIdleTimeout = () => {
       setIsIdle(false);
       window.clearTimeout(idleTimeout);
-      idleTimeout = window.setTimeout(() => setIsIdle(true), 5_000);
+      idleTimeout = window.setTimeout(() => setIsIdle(true), 7_000);
     };
 
     resetIdleTimeout();

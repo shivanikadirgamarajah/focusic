@@ -8,6 +8,80 @@ export const TRACK_GRID_SM_BREAKPOINT_PX = 640;
 export const TRACK_GRID_MD_BREAKPOINT_PX = 768;
 export const DEFAULT_TRACK_GRID_COLUMNS = 4;
 export const MAX_LOAD_MORE_FETCHES_PER_ROW = 3;
+export const PRELOAD_VIEWPORTS_AHEAD = 2;
+export const LOAD_MORE_ROOT_MARGIN = `0px 0px ${PRELOAD_VIEWPORTS_AHEAD * 100}% 0px`;
+
+export interface SentinelPreloadCheckInput {
+  sentinelTop: number;
+  sentinelWidth: number;
+  sentinelHeight: number;
+  viewportHeight: number;
+  viewportsAhead?: number;
+}
+
+export interface SentinelLayoutSnapshot {
+  visibleTrackCount: number;
+  columns: number;
+  sentinelDocumentTop: number;
+  viewportWidth: number;
+  scrollY: number;
+}
+
+export function isSentinelWithinPreloadDistance({
+  sentinelTop,
+  sentinelWidth,
+  sentinelHeight,
+  viewportHeight,
+  viewportsAhead = PRELOAD_VIEWPORTS_AHEAD,
+}: SentinelPreloadCheckInput): boolean {
+  if (
+    !Number.isFinite(sentinelTop) ||
+    !Number.isFinite(sentinelWidth) ||
+    !Number.isFinite(sentinelHeight) ||
+    !Number.isFinite(viewportHeight) ||
+    viewportHeight <= 0
+  ) {
+    return false;
+  }
+
+  if (sentinelWidth <= 0 && sentinelHeight <= 0) {
+    return false;
+  }
+
+  const safeViewportsAhead = Math.max(0, viewportsAhead);
+  const maxSentinelTop = viewportHeight * (1 + safeViewportsAhead);
+  return sentinelTop < maxSentinelTop;
+}
+
+export function hasSentinelLayoutStalled(
+  previous: SentinelLayoutSnapshot | null,
+  current: SentinelLayoutSnapshot
+): boolean {
+  if (!previous) {
+    return false;
+  }
+
+  if (
+    previous.columns !== current.columns ||
+    previous.viewportWidth !== current.viewportWidth ||
+    Math.abs(previous.scrollY - current.scrollY) >= 1
+  ) {
+    return false;
+  }
+
+  const previousRows = Math.ceil(
+    Math.max(0, previous.visibleTrackCount) / Math.max(1, previous.columns)
+  );
+  const currentRows = Math.ceil(
+    Math.max(0, current.visibleTrackCount) / Math.max(1, current.columns)
+  );
+
+  if (currentRows <= previousRows) {
+    return false;
+  }
+
+  return current.sentinelDocumentTop <= previous.sentinelDocumentTop;
+}
 
 export function getTrackGridColumnCount(viewportWidth?: number): number {
   if (

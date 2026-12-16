@@ -34,6 +34,7 @@ import {
   splitInitialTracksForGrid,
   takeNextRowFromBuffer,
 } from "@/app/lib/trackRows";
+import { useAutoLoadMore, type LoadMoreOutcome } from "@/app/lib/useAutoLoadMore";
 
 type UserPreferences = {
   workType?: string;
@@ -97,7 +98,6 @@ export default function Home() {
   const [lastSearchQuery, setLastSearchQuery] = useState<string | null>(null);
   const [userPreferences, setUserPreferences] = useState<UserPreferences | null>(null);
   const loadMoreSentinelRef = useRef<HTMLElement>(null);
-  const loadMoreHandlerRef = useRef<(options?: StartLoadMoreOptions) => Promise<void>>(async () => { });
   const tracksRef = useRef(tracks);
   const bufferedTracksRef = useRef<Track[]>([]);
   const currentTrackRef = useRef(currentTrack);
@@ -440,8 +440,8 @@ export default function Home() {
     
   }
 
-  async function handleLoadMore(options?: StartLoadMoreOptions) {
-    if (isSearching) return;
+  async function handleLoadMore(options?: StartLoadMoreOptions): Promise<LoadMoreOutcome> {
+    if (isSearching) return "ignored";
 
     const controller = getRequestController();
     const isManual = options?.manual === true;
@@ -464,19 +464,19 @@ export default function Home() {
         controller.isLoadMoreInFlight() ||
         (!isManual && controller.isAutoLoadMorePaused())
       ) {
-        return;
+        return "ignored";
       }
 
       setLoadMoreError(null);
       updateBufferedTracks(bufferedResult.remaining);
       setTracks((previousTracks) => mergeUniqueTracks(previousTracks, bufferedResult.taken));
-      return;
+      return "loaded";
     }
 
-    if (!lastSearchQuery || !nextPageToken) return;
+    if (!lastSearchQuery || !nextPageToken) return "no_progress";
 
     const request = controller.startLoadMore(options);
-    if (!request) return;
+    if (!request) return "ignored";
 
     const queryToFetch = lastSearchQuery;
     let pageTokenToFetch: string | null = nextPageToken;
@@ -505,7 +505,7 @@ export default function Home() {
             signal: request.signal,
           }
         );
-        if (!request.isCurrent()) return;
+        if (!request.isCurrent()) return "ignored";
 
         pageTokenToFetch = newNextPageToken;
         setNextPageToken(newNextPageToken);
@@ -527,7 +527,7 @@ export default function Home() {
         fetchedBatches.push({ videos, timestamp });
       }
 
-      if (!request.isCurrent()) return;
+      if (!request.isCurrent()) return "ignored";
 
       const { taken, remaining } = takeNextRowFromBuffer(
         tracksRef.current,
@@ -545,9 +545,11 @@ export default function Home() {
           timestamp: batch.timestamp,
         });
       }
+
+      return taken.length > 0 ? "loaded" : "no_progress";
     } catch (error) {
       if (!request.isCurrent() || isAbortError(error)) {
-        return;
+        return "ignored";
       }
       if (fetchedBatches.length > 0) {
         updateBufferedTracks(workingBuffer);
@@ -555,6 +557,7 @@ export default function Home() {
       failed = true;
       console.error("Error loading more tracks:", error);
       setLoadMoreError("Unable to load more tracks. Please try again.");
+      return "ignored";
     } finally {
       if (request.finish({ failed })) {
         setIsLoadingMore(false);
@@ -562,36 +565,21 @@ export default function Home() {
     }
   }
 
-  useEffect(() => {
-    loadMoreHandlerRef.current = handleLoadMore;
-  });
-
   const hasTracks = tracks.length > 0;
+  const visibleTrackCount = filterVisibleFocusTracks(tracks).length;
   const hasMoreTracks = bufferedTracks.length > 0 || Boolean(nextPageToken);
   const canObserveLoadMore =
     hasTracks && hasMoreTracks && !isSearching && !loadMoreError;
 
-  useEffect(() => {
-    const sentinel = loadMoreSentinelRef.current;
-    if (!sentinel || !canObserveLoadMore) return;
-
-    const observer = new IntersectionObserver(
-      ([entry]) => {
-        if (entry?.isIntersecting) {
-          void loadMoreHandlerRef.current();
-        }
-      },
-      {
-        root: null,
-        rootMargin: "0px",
-        threshold: 0,
-      }
-    );
-
-    observer.observe(sentinel);
-
-    return () => observer.disconnect();
-  }, [canObserveLoadMore]);
+  useAutoLoadMore({
+    sentinelRef: loadMoreSentinelRef,
+    enabled: canObserveLoadMore,
+    isLoadingMore,
+    trackCount: tracks.length,
+    visibleTrackCount,
+    feedKey: lastSearchQuery,
+    onLoadMore: () => handleLoadMore(),
+  });
 
 
   function handleSearchStart() {

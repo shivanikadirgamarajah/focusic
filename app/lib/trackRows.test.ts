@@ -2,10 +2,14 @@ import { describe, expect, it } from "vitest";
 import type { Track } from "@/app/types";
 import {
   DEFAULT_TRACK_GRID_COLUMNS,
+  LOAD_MORE_ROOT_MARGIN,
+  PRELOAD_VIEWPORTS_AHEAD,
   appendUniqueVisibleTracksToBuffer,
   applyClassifiedTracksToBuffer,
   getTrackGridColumnCount,
   getTracksToLoadForNextRow,
+  hasSentinelLayoutStalled,
+  isSentinelWithinPreloadDistance,
   splitInitialTracksForGrid,
   takeNextRowFromBuffer,
 } from "./trackRows";
@@ -185,6 +189,154 @@ describe("trackRows helpers", () => {
       );
 
       expect(updated.map((t) => t.videoId)).toEqual(["other"]);
+    });
+  });
+
+  describe("preload viewport helpers", () => {
+    it("defaults to preloading at least two viewport pages ahead", () => {
+      expect(PRELOAD_VIEWPORTS_AHEAD).toBe(2);
+      expect(LOAD_MORE_ROOT_MARGIN).toBe("0px 0px 200% 0px");
+    });
+
+    it("keeps loading while sentinel is less than two viewport pages below the viewport", () => {
+      const viewportHeight = 900;
+
+      // Inside current viewport
+      expect(
+        isSentinelWithinPreloadDistance({
+          sentinelTop: 600,
+          sentinelWidth: 1200,
+          sentinelHeight: 48,
+          viewportHeight,
+        })
+      ).toBe(true);
+
+      // One page below the viewport bottom (900 + 900 = 1800)
+      expect(
+        isSentinelWithinPreloadDistance({
+          sentinelTop: 1800,
+          sentinelWidth: 1200,
+          sentinelHeight: 48,
+          viewportHeight,
+        })
+      ).toBe(true);
+
+      // Just under two pages below the viewport bottom (900 + 1800 - 1 = 2699)
+      expect(
+        isSentinelWithinPreloadDistance({
+          sentinelTop: 2699,
+          sentinelWidth: 1200,
+          sentinelHeight: 48,
+          viewportHeight,
+        })
+      ).toBe(true);
+
+      // Exactly two pages below the viewport bottom (900 + 1800 = 2700) -> stop
+      expect(
+        isSentinelWithinPreloadDistance({
+          sentinelTop: 2700,
+          sentinelWidth: 1200,
+          sentinelHeight: 48,
+          viewportHeight,
+        })
+      ).toBe(false);
+
+      // Further than two pages below -> stop
+      expect(
+        isSentinelWithinPreloadDistance({
+          sentinelTop: 3100,
+          sentinelWidth: 1200,
+          sentinelHeight: 48,
+          viewportHeight,
+        })
+      ).toBe(false);
+    });
+
+    it("returns false for unmounted/hidden sentinels or invalid viewport measurements", () => {
+      expect(
+        isSentinelWithinPreloadDistance({
+          sentinelTop: 0,
+          sentinelWidth: 0,
+          sentinelHeight: 0,
+          viewportHeight: 900,
+        })
+      ).toBe(false);
+
+      expect(
+        isSentinelWithinPreloadDistance({
+          sentinelTop: 500,
+          sentinelWidth: 1200,
+          sentinelHeight: 48,
+          viewportHeight: 0,
+        })
+      ).toBe(false);
+
+      expect(
+        isSentinelWithinPreloadDistance({
+          sentinelTop: Number.NaN,
+          sentinelWidth: 1200,
+          sentinelHeight: 48,
+          viewportHeight: 900,
+        })
+      ).toBe(false);
+    });
+
+    it("detects stalled layouts when row count increases without pushing the sentinel down", () => {
+      const previous = {
+        visibleTrackCount: 12,
+        columns: 4,
+        sentinelDocumentTop: 1360,
+        viewportWidth: 1440,
+        scrollY: 0,
+      };
+
+      // Normal row growth pushes sentinel downward -> not stalled
+      expect(
+        hasSentinelLayoutStalled(previous, {
+          ...previous,
+          visibleTrackCount: 16,
+          sentinelDocumentTop: 1668,
+        })
+      ).toBe(false);
+
+      // Collapsed container: rows increased from 3 to 4, but sentinel did not move -> stalled
+      expect(
+        hasSentinelLayoutStalled(previous, {
+          ...previous,
+          visibleTrackCount: 16,
+          sentinelDocumentTop: 1360,
+        })
+      ).toBe(true);
+
+      // User scrolled -> not treated as stationary stall
+      expect(
+        hasSentinelLayoutStalled(previous, {
+          ...previous,
+          visibleTrackCount: 16,
+          sentinelDocumentTop: 1360,
+          scrollY: 200,
+        })
+      ).toBe(false);
+
+      // Window resized / columns changed -> not stalled
+      expect(
+        hasSentinelLayoutStalled(previous, {
+          ...previous,
+          visibleTrackCount: 16,
+          columns: 3,
+          viewportWidth: 700,
+          sentinelDocumentTop: 1360,
+        })
+      ).toBe(false);
+
+      // Visible track count shrank after classification -> not stalled
+      expect(
+        hasSentinelLayoutStalled(previous, {
+          ...previous,
+          visibleTrackCount: 10,
+          sentinelDocumentTop: 1200,
+        })
+      ).toBe(false);
     });
   });
 });

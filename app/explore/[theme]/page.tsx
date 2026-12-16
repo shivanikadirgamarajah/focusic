@@ -33,6 +33,7 @@ import {
   splitInitialTracksForGrid,
   takeNextRowFromBuffer,
 } from "@/app/lib/trackRows";
+import { useAutoLoadMore, type LoadMoreOutcome } from "@/app/lib/useAutoLoadMore";
 import { decodeThemeParam, resolveExploreTheme } from "@/app/lib/exploreThemes";
 
 type YoutubeVideo = FallbackVideo;
@@ -56,7 +57,6 @@ export default function ThemePage() {
   const [error, setError] = useState<string | null>(null);
   const [loadedThemeKey, setLoadedThemeKey] = useState<string | null>(null);
   const loadMoreSentinelRef = useRef<HTMLElement>(null);
-  const loadMoreHandlerRef = useRef<(options?: StartLoadMoreOptions) => Promise<void>>(async () => {});
   const tracksRef = useRef(tracks);
   const bufferedStateRef = useRef(bufferedState);
   const currentTrackRef = useRef(currentTrack);
@@ -238,7 +238,7 @@ export default function ThemePage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resolvedTheme.key, resolvedTheme.query, resolvedTheme.title]);
 
-  async function handleLoadMore(options?: StartLoadMoreOptions) {
+  async function handleLoadMore(options?: StartLoadMoreOptions): Promise<LoadMoreOutcome> {
     const activeThemeKey = resolvedTheme.key;
     const activeThemeQuery = resolvedTheme.query;
     const activeThemeMood = resolvedTheme.title;
@@ -267,20 +267,20 @@ export default function ThemePage() {
         controller.isLoadMoreInFlight() ||
         (!isManual && controller.isAutoLoadMorePaused())
       ) {
-        return;
+        return "ignored";
       }
 
       setLoadMoreError(null);
       setError(null);
       updateBufferedTracks(activeThemeKey, bufferedResult.remaining);
       setTracks((previousTracks) => mergeUniqueTracks(previousTracks, bufferedResult.taken));
-      return;
+      return "loaded";
     }
 
-    if (!nextPageToken) return;
+    if (!nextPageToken) return "no_progress";
 
     const request = controller.startLoadMore(options);
-    if (!request) return;
+    if (!request) return "ignored";
 
     let pageToken: string | null = nextPageToken;
     let workingBuffer = appendUniqueVisibleTracksToBuffer(
@@ -309,7 +309,7 @@ export default function ThemePage() {
             signal: request.signal,
           }
         );
-        if (!request.isCurrent()) return;
+        if (!request.isCurrent()) return "ignored";
 
         pageToken = newNextPageToken;
         setPagination({ theme: activeThemeKey, nextPageToken: newNextPageToken });
@@ -331,7 +331,7 @@ export default function ThemePage() {
         fetchedBatches.push({ videos, timestamp });
       }
 
-      if (!request.isCurrent()) return;
+      if (!request.isCurrent()) return "ignored";
 
       const { taken, remaining } = takeNextRowFromBuffer(
         tracksRef.current,
@@ -352,9 +352,11 @@ export default function ThemePage() {
           batch.timestamp
         );
       }
+
+      return taken.length > 0 ? "loaded" : "no_progress";
     } catch (error) {
       if (!request.isCurrent() || isAbortError(error)) {
-        return;
+        return "ignored";
       }
       if (fetchedBatches.length > 0) {
         updateBufferedTracks(activeThemeKey, workingBuffer);
@@ -364,6 +366,7 @@ export default function ThemePage() {
       const message = error instanceof Error ? error.message : "Unable to load more tracks";
       setLoadMoreError(message);
       setError(message);
+      return "ignored";
     } finally {
       if (request.finish({ failed })) {
         setIsLoadingMore(false);
@@ -371,35 +374,21 @@ export default function ThemePage() {
     }
   }
 
-  useEffect(() => {
-    loadMoreHandlerRef.current = handleLoadMore;
-  });
-
   const hasTracks = tracks.length > 0;
+  const visibleTrackCount = filterVisibleFocusTracks(tracks).length;
   const hasMoreTracks = bufferedTracks.length > 0 || Boolean(nextPageToken);
   const canObserveLoadMore =
     !isLoading && hasLoadedThemeTracks && hasTracks && hasMoreTracks && !loadMoreError;
 
-  useEffect(() => {
-    const sentinel = loadMoreSentinelRef.current;
-    if (!sentinel || !canObserveLoadMore) return;
-
-    const observer = new IntersectionObserver(
-      ([entry]) => {
-        if (entry?.isIntersecting) {
-          void loadMoreHandlerRef.current();
-        }
-      },
-      {
-        root: null,
-        rootMargin: "0px",
-        threshold: 0,
-      }
-    );
-
-    observer.observe(sentinel);
-    return () => observer.disconnect();
-  }, [canObserveLoadMore]);
+  useAutoLoadMore({
+    sentinelRef: loadMoreSentinelRef,
+    enabled: canObserveLoadMore,
+    isLoadingMore,
+    trackCount: tracks.length,
+    visibleTrackCount,
+    feedKey: resolvedTheme.key,
+    onLoadMore: () => handleLoadMore(),
+  });
 
   function handlePlayNext() {
     if (!currentTrack || tracks.length === 0) return;

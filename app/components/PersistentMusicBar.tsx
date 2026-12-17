@@ -614,6 +614,7 @@ export default function PersistentMusicBar() {
           visibility: "visible",
           pointerEvents: "none",
           border: "0",
+          borderRadius: "8px",
         });
       } else {
         Object.assign(iframe.style, {

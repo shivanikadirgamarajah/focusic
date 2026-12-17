@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import { useState, useSyncExternalStore, type MouseEvent } from "react";
 import { Track } from "@/app/types";
 import { useMusic } from "@/app/context/MusicContext";
@@ -41,6 +42,7 @@ export default function TrackPlayer({
   const { setIsPlaying, setCurrentTrack, isPlaying, currentTrack } = useMusic();
   const isCurrentTrack = currentTrack?.videoId === track.videoId;
   const shouldPlayPreview = isCurrentTrack && isPlaying;
+  const glowVideoId = currentTrack?.videoId ?? track.videoId;
 
   const likedSongIds = useSyncExternalStore(
     subscribeToLikedSongs,
@@ -87,27 +89,43 @@ export default function TrackPlayer({
 
   return (
     <section className="space-y-4">
-      <h2 className="text-2xl font-bold">{track.title}</h2>
+      <h2 className="relative z-10 text-2xl font-bold">{track.title}</h2>
 
-      <div
-        id="focusic-video-slot"
-        className="relative aspect-video min-h-[200px] w-full bg-black rounded-lg overflow-hidden cursor-pointer"
-        onClick={handlePlayPause}
-      >
-        {!isFullscreen && (
-          <button
-            type="button"
-            onClick={handleToggleFullscreen}
-            className="absolute bottom-3 right-3 z-[91] cursor-pointer rounded-lg bg-black/60 px-3 py-1.5 text-white backdrop-blur-sm transition hover:bg-black/80"
-            title="Expand player"
-            aria-label="Expand player"
-            aria-expanded={isFullscreen}
-          >
-            <span aria-hidden="true">⛶</span>
-          </button>
+      <div className="relative">
+        {!isFullscreen && glowVideoId && (
+          <div aria-hidden="true" className="video-ambient-glow">
+            <Image
+              src={`https://i.ytimg.com/vi/${glowVideoId}/mqdefault.jpg`}
+              alt=""
+              fill
+              sizes="(max-width: 768px) 100vw, 800px"
+              unoptimized
+              className="object-cover"
+            />
+          </div>
         )}
+
+        <div
+          id="focusic-video-slot"
+          className="relative aspect-video min-h-[200px] w-full bg-black rounded-lg overflow-hidden cursor-pointer"
+          onClick={handlePlayPause}
+        >
+          {!isFullscreen && (
+            <button
+              type="button"
+              onClick={handleToggleFullscreen}
+              className="absolute bottom-3 right-3 z-[91] cursor-pointer rounded-lg bg-black/60 px-3 py-1.5 text-white backdrop-blur-sm transition hover:bg-black/80"
+              title="Expand player"
+              aria-label="Expand player"
+              aria-expanded={isFullscreen}
+            >
+              <span aria-hidden="true">⛶</span>
+            </button>
+          )}
+        </div>
       </div>
-      <div className="flex gap-3">
+
+      <div className="relative z-10 flex gap-3">
         <button
           onClick={handlePlayPause}
           className="rounded-lg bg-green-600 px-4 py-2 font-semibold text-white hover:bg-green-700 transition"
@@ -151,7 +169,7 @@ export default function TrackPlayer({
       </div>
 
       {showInsights && (
-        <div className="space-y-2 text-sm bg-gray-900 rounded-lg p-4 border border-gray-700">
+        <div className="relative z-10 space-y-2 text-sm bg-gray-900 rounded-lg p-4 border border-gray-700">
           {track.genre && (
             <p>
               <strong>Genre:</strong> {track.genre}

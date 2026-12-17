@@ -66,7 +66,30 @@ html.focusic-expanded #youtube-player-container {
   display: block !important;
   z-index: 90 !important;
   border: 0 !important;
+  border-radius: 0 !important;
   pointer-events: none !important;
+}
+
+.video-ambient-glow {
+  position: absolute;
+  inset: -12px;
+  z-index: 0;
+  pointer-events: none;
+  filter: blur(70px) saturate(1.8) brightness(1.1);
+  opacity: 0.45;
+  transform: scale(1.56);
+  mix-blend-mode: screen;
+  transition: opacity 400ms ease;
+}
+
+html.focusic-expanded .video-ambient-glow {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .video-ambient-glow {
+    transition: none;
+  }
 }
 
 @keyframes colorShift-work {
@@ -166,3 +189,4 @@ html.focusic-expanded #youtube-player-container {
 .timer-text-break {
   animation: textColorShift-break 12s ease-in-out infinite;
 }
+

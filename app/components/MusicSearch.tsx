@@ -179,7 +179,7 @@ export default function MusicSearch({
         {/* Soft ambient glow */}
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute -inset-0.5 rounded-xl bg-gradient-to-r from-blue-500/35 via-white/25 to-indigo-500/35 opacity-75 blur-lg transition duration-300 group-hover:opacity-90 group-focus-within:opacity-100 group-focus-within:blur-xl"
+          className="pointer-events-none absolute -inset-10 rounded-xl bg-gradient-to-r from-blue-400/60 via-sky-200/40 to-indigo-400/60 opacity-25 blur-md transform-gpu"
         />
 
         <div className="relative flex-1">
@@ -193,7 +193,7 @@ export default function MusicSearch({
             }}
             onKeyDown={(e) => e.key === "Enter" && !isLoading && !loading && handleSearch()}
             placeholder=""
-            className="relative z-10 w-full rounded-lg bg-white px-4 py-3 text-black placeholder-gray-500 shadow-[0_0_20px_rgba(255,255,255,0.18)] transition duration-300 focus:outline-none focus:ring-2 focus:ring-blue-400/80 focus:shadow-[0_0_28px_rgba(96,165,250,0.4)]"
+            className="relative z-10 w-full rounded-lg bg-white px-4 py-3 text-black placeholder-gray-500 shadow-[0_0_24px_rgba(147,197,253,0.35)] transition duration-300 focus:outline-none focus:ring-2 focus:ring-blue-400/80 focus:shadow-[0_0_32px_rgba(96,165,250,0.65)]"
           />
           {!mood && (
             <div className="pointer-events-none absolute left-4 top-3 z-20 text-gray-500">
@@ -211,7 +211,7 @@ export default function MusicSearch({
         <button
           onClick={handleSearch}
           disabled={isLoading || !mood.trim() || loading}
-          className="relative z-10 rounded-lg bg-white px-5 py-3 font-semibold text-black transition hover:bg-gray-100 disabled:opacity-50"
+          className="relative z-10 rounded-lg bg-white px-5 py-3 font-semibold text-black shadow-[0_0_20px_rgba(129,140,248,0.28)] transition hover:bg-gray-100 disabled:bg-neutral-500 disabled:text-black/80 disabled:hover:bg-neutral-500"
         >
           {isLoading ? "Loading..." : "Start"}
         </button>

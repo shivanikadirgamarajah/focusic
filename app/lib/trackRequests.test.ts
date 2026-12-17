@@ -622,5 +622,27 @@ describe("trackRequests helpers", () => {
       expect(nextTokenPage.videos).toHaveLength(1);
       expect(nextTokenPage.nextPageToken).toBe("page-2");
     });
+
+    it("filters out reels/shorts and videos under 30 seconds returned in search responses", async () => {
+      const fetchImpl = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            videos: [
+              { videoId: "v-short", title: "Calm Beat #shorts", channel: "Ch", duration: "0:45" },
+              { videoId: "v-reel", title: "Vibe #reels", channel: "Ch", duration: "1:00" },
+              { videoId: "v-under30", title: "Quick Loop", channel: "Ch", duration: "0:29" },
+              { videoId: "v-30s", title: "Exact 30s Loop", channel: "Ch", duration: "0:30" },
+              { videoId: "v-live", title: "24/7 Study Radio", channel: "Ch", duration: "LIVE" },
+            ],
+            nextPageToken: "page-2",
+          }),
+          { status: 200 }
+        )
+      );
+
+      const page = await fetchYoutubeSearchPage("lofi focus", { fetchImpl });
+      expect(page.videos.map((v) => v.videoId)).toEqual(["v-30s", "v-live"]);
+      expect(page.nextPageToken).toBe("page-2");
+    });
   });
 });

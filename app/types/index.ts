@@ -29,7 +29,7 @@ export type VisibleFocusTrackCandidate = Pick<Track, "focusScore"> &
 export function isVisibleFocusTrack(track: VisibleFocusTrackCandidate) {
   if (
     typeof track.focusScore !== "number" ||
-    track.focusScore <= MIN_VISIBLE_FOCUS_SCORE
+    !(track.focusScore > MIN_VISIBLE_FOCUS_SCORE)
   ) {
     return false;
   }

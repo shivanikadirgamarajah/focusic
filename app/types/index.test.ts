@@ -28,6 +28,58 @@ describe("focus track visibility and fallback scoring", () => {
       expect(isVisibleFocusTrack({ focusScore: MIN_VISIBLE_FOCUS_SCORE + 0.1 })).toBe(true);
       expect(isVisibleFocusTrack({ focusScore: FALLBACK_MIN_FOCUS_SCORE })).toBe(true);
     });
+
+    it("hides reels/shorts and tracks shorter than 30 seconds while keeping 30s+ and LIVE tracks", () => {
+      expect(
+        isVisibleFocusTrack({
+          focusScore: 9,
+          title: "Tiny Clip",
+          duration: "0:29",
+        })
+      ).toBe(false);
+      expect(
+        isVisibleFocusTrack({
+          focusScore: 9,
+          title: "Micro Sound",
+          duration: "0:01",
+        })
+      ).toBe(false);
+      expect(
+        isVisibleFocusTrack({
+          focusScore: 9,
+          title: "Chill Beat #shorts",
+          duration: "0:45",
+        })
+      ).toBe(false);
+      expect(
+        isVisibleFocusTrack({
+          focusScore: 9,
+          title: "Study Aesthetic #reels",
+          duration: "1:00",
+        })
+      ).toBe(false);
+      expect(
+        isVisibleFocusTrack({
+          focusScore: 9,
+          title: "Thirty Second Loop",
+          duration: "0:30",
+        })
+      ).toBe(true);
+      expect(
+        isVisibleFocusTrack({
+          focusScore: 9,
+          title: "Reel-to-Reel Analog Lofi",
+          duration: "45:00",
+        })
+      ).toBe(true);
+      expect(
+        isVisibleFocusTrack({
+          focusScore: 9,
+          title: "24/7 Lofi Radio",
+          duration: "LIVE",
+        })
+      ).toBe(true);
+    });
   });
 
   describe("getFallbackFocusScore", () => {

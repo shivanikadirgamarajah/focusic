@@ -77,11 +77,14 @@ html.focusic-expanded #youtube-player-container {
   pointer-events: none;
   filter: blur(70px) saturate(1.8) brightness(1.1);
   opacity: 0.45;
-  transform: scale(1.56);
+  transform: translate3d(0, 0, 0) scale(1.56);
+  will-change: transform, filter, opacity;
+  backface-visibility: hidden;
   mix-blend-mode: screen;
   transition: opacity 400ms ease;
 }
 
+/* Hide the preview glow when the player expands fullscreen */
 html.focusic-expanded .video-ambient-glow {
   opacity: 0;
 }

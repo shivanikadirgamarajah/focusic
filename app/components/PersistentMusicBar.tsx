@@ -2,7 +2,7 @@
 
 import Image from "next/image";
 import { useMusic } from "@/app/context/MusicContext";
-import { useState, useEffect, useRef, useCallback, useSyncExternalStore } from "react";
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, useSyncExternalStore } from "react";
 import {
   getLikedSongIdsSnapshot,
   getServerLikedSongIdsSnapshot,
@@ -86,6 +86,9 @@ declare global {
   }
 }
 
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
 export default function PersistentMusicBar() {
   const { currentTrack, tracks, isPlaying, setCurrentTrack, setIsPlaying, playNext } = useMusic();
   const [playbackProgress, setPlaybackProgress] = useState<{
@@ -132,6 +135,7 @@ export default function PersistentMusicBar() {
   const scrubControllerRef = useRef<ScrubDragController | null>(null);
   const durationRef = useRef(duration);
   const playbackSyncControllerRef = useRef<PlaybackStateSyncController | null>(null);
+  const positionPlayerRef = useRef<(() => void) | null>(null);
 
   const toggleFullscreen = async () => {
     try {
@@ -297,8 +301,9 @@ export default function PersistentMusicBar() {
     return playbackSyncControllerRef.current;
   }, [updatePlayerReady]);
 
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     currentTrackRef.current = currentTrack;
+    positionPlayerRef.current?.();
   }, [currentTrack]);
 
   useEffect(() => {
@@ -636,6 +641,8 @@ export default function PersistentMusicBar() {
       frame = requestAnimationFrame(positionPlayer);
     }
 
+    positionPlayerRef.current = positionPlayer;
+
     const observer = new MutationObserver(scheduleUpdate);
 
     observer.observe(document.body, {
@@ -647,9 +654,10 @@ export default function PersistentMusicBar() {
     window.addEventListener("resize", scheduleUpdate);
     window.addEventListener("focusic:youtube-ready", scheduleUpdate);
 
-    scheduleUpdate();
+    positionPlayer();
 
     return () => {
+      positionPlayerRef.current = null;
       cancelAnimationFrame(frame);
       observer.disconnect();
       resizeObserver.disconnect();
@@ -657,7 +665,7 @@ export default function PersistentMusicBar() {
       window.removeEventListener("resize", scheduleUpdate);
       window.removeEventListener("focusic:youtube-ready", scheduleUpdate);
     };
-  }, [currentTrack?.videoId]);
+  }, []);
   // Load video when track changes
   useEffect(() => {
     clearPendingSkipTimeout();

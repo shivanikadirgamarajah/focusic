@@ -1,7 +1,7 @@
 "use client";
 
 import Image from "next/image";
-import { useState, useSyncExternalStore, type MouseEvent } from "react";
+import { useEffect, useState, useSyncExternalStore, type MouseEvent } from "react";
 import { Track } from "@/app/types";
 import { useMusic } from "@/app/context/MusicContext";
 import {
@@ -43,6 +43,41 @@ export default function TrackPlayer({
   const isCurrentTrack = currentTrack?.videoId === track.videoId;
   const shouldPlayPreview = isCurrentTrack && isPlaying;
   const glowVideoId = currentTrack?.videoId ?? track.videoId;
+  const [loadedGlowVideoId, setLoadedGlowVideoId] = useState(glowVideoId);
+
+  useEffect(() => {
+    if (!glowVideoId || glowVideoId === loadedGlowVideoId) return;
+
+    let cancelled = false;
+    const preloader = new window.Image();
+
+    const commit = () => {
+      if (!cancelled) {
+        setLoadedGlowVideoId(glowVideoId);
+      }
+    };
+
+    const handleReady = () => {
+      if (cancelled) return;
+      if (typeof preloader.decode === "function") {
+        void preloader.decode().then(commit, commit);
+      } else {
+        commit();
+      }
+    };
+
+    preloader.onload = handleReady;
+    preloader.src = `https://i.ytimg.com/vi/${glowVideoId}/mqdefault.jpg`;
+
+    if (preloader.complete && preloader.naturalWidth > 0) {
+      void Promise.resolve().then(handleReady);
+    }
+
+    return () => {
+      cancelled = true;
+      preloader.onload = null;
+    };
+  }, [glowVideoId, loadedGlowVideoId]);
 
   const likedSongIds = useSyncExternalStore(
     subscribeToLikedSongs,
@@ -92,13 +127,15 @@ export default function TrackPlayer({
       <h2 className="relative z-10 text-2xl font-bold">{track.title}</h2>
 
       <div className="relative">
-        {!isFullscreen && glowVideoId && (
+        {!isFullscreen && loadedGlowVideoId && (
           <div aria-hidden="true" className="video-ambient-glow">
             <Image
-              src={`https://i.ytimg.com/vi/${glowVideoId}/mqdefault.jpg`}
+              src={`https://i.ytimg.com/vi/${loadedGlowVideoId}/mqdefault.jpg`}
               alt=""
               fill
               sizes="(max-width: 768px) 100vw, 800px"
+              loading="eager"
+              decoding="sync"
               unoptimized
               className="object-cover"
             />

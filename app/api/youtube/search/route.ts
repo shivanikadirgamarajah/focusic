@@ -4,6 +4,10 @@ import {
   decodeHtmlEntities,
   extractYoutubeVideoId,
   formatYoutubeDuration,
+  isBlockedYoutubeVideo,
+  isReelOrShortUrl,
+  shouldProbeYoutubeShort,
+  type YoutubeThumbnailsMap,
 } from "../../../lib/youtube";
 
 type YoutubeSearchResultVideo = {
@@ -17,16 +21,79 @@ type YoutubeSearchResultVideo = {
 type CachedYoutubeSearchResponse = {
   videos: YoutubeSearchResultVideo[];
   nextPageToken: string | null;
+  blockedReason?: string;
 };
 
 const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
 const SEARCH_CACHE_MAX_ENTRIES = 150;
+const SHORT_STATUS_CACHE_TTL_MS = 60 * 60 * 1000;
+const SHORT_STATUS_CACHE_MAX_ENTRIES = 1000;
+const SHORT_PROBE_TIMEOUT_MS = 2500;
+const MAX_EMPTY_PAGE_ADVANCES = 2;
 const CACHE_CONTROL_HEADER = "public, max-age=180, stale-while-revalidate=300";
+
+const BLOCKED_REEL_MESSAGE = "Reels and YouTube Shorts are blocked.";
+const BLOCKED_DURATION_MESSAGE = "Videos shorter than 30 seconds are blocked.";
 
 const youtubeSearchCache = createTtlCache<CachedYoutubeSearchResponse>({
   ttlMs: SEARCH_CACHE_TTL_MS,
   maxEntries: SEARCH_CACHE_MAX_ENTRIES,
 });
+
+const youtubeShortStatusCache = createTtlCache<boolean>({
+  ttlMs: SHORT_STATUS_CACHE_TTL_MS,
+  maxEntries: SHORT_STATUS_CACHE_MAX_ENTRIES,
+});
+
+async function isYoutubeShortVideo(videoId: string): Promise<boolean> {
+  const cached = youtubeShortStatusCache.get(videoId);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), SHORT_PROBE_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(
+      `https://www.youtube.com/shorts/${encodeURIComponent(videoId)}`,
+      {
+        method: "HEAD",
+        redirect: "manual",
+        signal: controller.signal,
+      }
+    );
+
+    if (response.status === 200) {
+      youtubeShortStatusCache.set(videoId, true);
+      return true;
+    }
+
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location")?.toLowerCase() ?? "";
+      const isChallengeOrConsent =
+        location.includes("consent.") ||
+        location.includes("/sorry") ||
+        location.includes("accounts.google.com");
+      if (!isChallengeOrConsent) {
+        youtubeShortStatusCache.set(videoId, false);
+      }
+      return false;
+    }
+
+    return false;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+type YoutubeThumbnail = {
+  url?: string;
+  width?: number;
+  height?: number;
+};
 
 type YoutubeSearchItem = {
   id: {
@@ -34,12 +101,12 @@ type YoutubeSearchItem = {
   };
   snippet: {
     title: string;
+    description?: string;
     channelTitle: string;
     liveBroadcastContent?: string;
-    thumbnails: {
-      medium?: {
-        url: string;
-      };
+    thumbnails: YoutubeThumbnailsMap & {
+      medium?: YoutubeThumbnail;
+      default?: YoutubeThumbnail;
     };
   };
 };
@@ -53,15 +120,13 @@ type YoutubeVideoDetailsItem = {
   id: string;
   snippet?: {
     title?: string;
+    description?: string;
+    tags?: string[];
     channelTitle?: string;
     liveBroadcastContent?: string;
-    thumbnails?: {
-      medium?: {
-        url?: string;
-      };
-      default?: {
-        url?: string;
-      };
+    thumbnails?: YoutubeThumbnailsMap & {
+      medium?: YoutubeThumbnail;
+      default?: YoutubeThumbnail;
     };
   };
   contentDetails?: {
@@ -79,6 +144,14 @@ export async function GET(req: Request) {
   const pageToken = searchParams.get("pageToken");
 
   try {
+    if (!pageToken && isReelOrShortUrl(q)) {
+      return NextResponse.json({
+        videos: [],
+        nextPageToken: null,
+        blockedReason: BLOCKED_REEL_MESSAGE,
+      });
+    }
+
     if (!process.env.YOUTUBE_API_KEY) {
       console.error("YOUTUBE_API_KEY is not set");
       return NextResponse.json(
@@ -137,24 +210,58 @@ export async function GET(req: Request) {
       }
 
       const directData = (await directResponse.json()) as YoutubeVideosApiResponse;
-      const directVideos = (directData.items ?? [])
-        .filter((item) => Boolean(item.id && item.snippet?.title))
-        .map((item) => ({
+      const directVideos: YoutubeSearchResultVideo[] = [];
+      let blockedReason: string | undefined;
+
+      for (const item of directData.items ?? []) {
+        if (!item.id || !item.snippet?.title) {
+          continue;
+        }
+
+        const title = decodeHtmlEntities(item.snippet.title);
+        const rawDuration = item.contentDetails?.duration;
+        const liveBroadcastContent = item.snippet.liveBroadcastContent;
+
+        const blockCheck = isBlockedYoutubeVideo({
+          title,
+          description: item.snippet.description,
+          tags: item.snippet.tags,
+          isoDuration: rawDuration,
+          liveBroadcastContent,
+          thumbnails: item.snippet.thumbnails,
+        });
+
+        if (blockCheck.blocked) {
+          blockedReason =
+            blockCheck.reason === "short_duration"
+              ? BLOCKED_DURATION_MESSAGE
+              : BLOCKED_REEL_MESSAGE;
+          continue;
+        }
+
+        if (
+          shouldProbeYoutubeShort(rawDuration, liveBroadcastContent) &&
+          (await isYoutubeShortVideo(item.id))
+        ) {
+          blockedReason = BLOCKED_REEL_MESSAGE;
+          continue;
+        }
+
+        directVideos.push({
           videoId: item.id,
-          title: decodeHtmlEntities(item.snippet?.title ?? ""),
-          channel: decodeHtmlEntities(item.snippet?.channelTitle ?? ""),
+          title,
+          channel: decodeHtmlEntities(item.snippet.channelTitle ?? ""),
           thumbnail:
-            item.snippet?.thumbnails?.medium?.url ??
-            item.snippet?.thumbnails?.default?.url,
-          duration: formatYoutubeDuration(
-            item.contentDetails?.duration,
-            item.snippet?.liveBroadcastContent
-          ),
-        }));
+            item.snippet.thumbnails?.medium?.url ??
+            item.snippet.thumbnails?.default?.url,
+          duration: formatYoutubeDuration(rawDuration, liveBroadcastContent),
+        });
+      }
 
       const directPayload: CachedYoutubeSearchResponse = {
         videos: directVideos,
         nextPageToken: null,
+        ...(directVideos.length === 0 && blockedReason ? { blockedReason } : {}),
       };
       if (directVideos.length > 0) {
         youtubeSearchCache.set(cacheKey, directPayload);
@@ -168,127 +275,222 @@ export async function GET(req: Request) {
       });
     }
 
-    const youtubeUrl = new URL("https://www.googleapis.com/youtube/v3/search");
+    let currentPageToken = pageToken;
+    let finalVideos: YoutubeSearchResultVideo[] = [];
+    let finalNextPageToken: string | null = null;
+    let finalDurationsResolved = true;
 
-    youtubeUrl.searchParams.set("part", "snippet");
-    youtubeUrl.searchParams.set("q", q);
-    youtubeUrl.searchParams.set("type", "video");
-    youtubeUrl.searchParams.set("maxResults", "12");
-    if (pageToken) {
-      youtubeUrl.searchParams.set("pageToken", pageToken);
-    }
-    youtubeUrl.searchParams.set("key", process.env.YOUTUBE_API_KEY);
+    for (let pageAttempt = 0; pageAttempt <= MAX_EMPTY_PAGE_ADVANCES; pageAttempt += 1) {
+      const youtubeUrl = new URL("https://www.googleapis.com/youtube/v3/search");
 
-    const response = await fetch(youtubeUrl);
-
-    if (!response.ok) {
-      const errorData = await response.text();
-      console.error("YouTube API error:", {
-        status: response.status,
-        statusText: response.statusText,
-        body: errorData.slice(0, 1000),
-      });
-      
-      let errorDetails = errorData;
-      try {
-        const parsed = JSON.parse(errorData);
-        errorDetails = parsed.error?.message || JSON.stringify(parsed);
-      } catch {
-        // Keep errorData as-is if not JSON
+      youtubeUrl.searchParams.set("part", "snippet");
+      youtubeUrl.searchParams.set("q", q);
+      youtubeUrl.searchParams.set("type", "video");
+      youtubeUrl.searchParams.set("maxResults", "12");
+      if (currentPageToken) {
+        youtubeUrl.searchParams.set("pageToken", currentPageToken);
       }
-      
-      // Log the full error for debugging
-      console.log("Full YouTube error response:", errorDetails);
-      
-      return NextResponse.json(
-        { 
-          error: "Failed to fetch YouTube videos", 
-          details: errorDetails,
+      youtubeUrl.searchParams.set("key", process.env.YOUTUBE_API_KEY);
+
+      const response = await fetch(youtubeUrl);
+
+      if (!response.ok) {
+        const errorData = await response.text();
+        console.error("YouTube API error:", {
           status: response.status,
-          type: response.status === 403 ? "invalid_api_key" : response.status === 401 ? "auth_error" : response.status === 429 ? "quota_exceeded" : "unknown"
-        },
-        { status: 500 }
-      );
-    }
-
-    const data = (await response.json()) as YoutubeSearchApiResponse;
-
-    if (!data.items || data.items.length === 0) {
-      console.warn("No items returned from YouTube API for query:", q);
-      return NextResponse.json({
-        videos: [],
-        nextPageToken: null
-      });
-    }
-
-    const validItems = data.items.filter(
-      (item) => Boolean(item.id?.videoId && item.snippet)
-    );
-
-    if (validItems.length === 0) {
-      return NextResponse.json({
-        videos: [],
-        nextPageToken: data.nextPageToken || null,
-      });
-    }
-
-    const allLiveBroadcasts = validItems.every(
-      (item) => item.snippet.liveBroadcastContent?.toLowerCase() === "live"
-    );
-
-    const rawDurationMap = new Map<string, string>();
-    let durationsResolved = true;
-
-    if (!allLiveBroadcasts) {
-      // Extract video IDs for the second API call to get durations
-      const videoIds = validItems.map((item) => item.id.videoId).join(",");
-
-      // Fetch video durations
-      const videosUrl = new URL("https://www.googleapis.com/youtube/v3/videos");
-      videosUrl.searchParams.set("part", "contentDetails");
-      videosUrl.searchParams.set("id", videoIds);
-      videosUrl.searchParams.set("key", process.env.YOUTUBE_API_KEY);
-
-      const videosResponse = await fetch(videosUrl);
-      durationsResolved = videosResponse.ok;
-      const videosData: YoutubeVideosApiResponse = videosResponse.ok
-        ? ((await videosResponse.json()) as YoutubeVideosApiResponse)
-        : { items: [] };
-
-      // Map raw ISO 8601 duration by videoId for quick lookup
-      if (videosData.items) {
-        videosData.items.forEach((item) => {
-          if (item.contentDetails?.duration) {
-            rawDurationMap.set(item.id, item.contentDetails.duration);
-          }
+          statusText: response.statusText,
+          body: errorData.slice(0, 1000),
         });
-      }
-    }
 
-    const videos = validItems.map((item) => ({
-      videoId: item.id.videoId,
-      title: decodeHtmlEntities(item.snippet.title),
-      channel: decodeHtmlEntities(item.snippet.channelTitle),
-      thumbnail: item.snippet.thumbnails?.medium?.url,
-      duration: formatYoutubeDuration(
-        rawDurationMap.get(item.id.videoId),
-        item.snippet.liveBroadcastContent
-      ),
-    }));
+        let errorDetails = errorData;
+        try {
+          const parsed = JSON.parse(errorData);
+          errorDetails = parsed.error?.message || JSON.stringify(parsed);
+        } catch {
+          // Keep errorData as-is if not JSON
+        }
+
+        // Log the full error for debugging
+        console.log("Full YouTube error response:", errorDetails);
+
+        return NextResponse.json(
+          {
+            error: "Failed to fetch YouTube videos",
+            details: errorDetails,
+            status: response.status,
+            type:
+              response.status === 403
+                ? "invalid_api_key"
+                : response.status === 401
+                  ? "auth_error"
+                  : response.status === 429
+                    ? "quota_exceeded"
+                    : "unknown",
+          },
+          { status: 500 }
+        );
+      }
+
+      const data = (await response.json()) as YoutubeSearchApiResponse;
+
+      if (!data.items || data.items.length === 0) {
+        if (pageAttempt === 0) {
+          console.warn("No items returned from YouTube API for query:", q);
+        }
+        finalVideos = [];
+        finalNextPageToken = null;
+        break;
+      }
+
+      const validItems = data.items.filter(
+        (item) => Boolean(item.id?.videoId && item.snippet)
+      );
+
+      if (validItems.length === 0) {
+        finalVideos = [];
+        finalNextPageToken = data.nextPageToken || null;
+        break;
+      }
+
+      const allLiveBroadcasts = validItems.every(
+        (item) => item.snippet.liveBroadcastContent?.toLowerCase() === "live"
+      );
+
+      const detailsById = new Map<string, YoutubeVideoDetailsItem>();
+      let durationsResolved = true;
+
+      if (!allLiveBroadcasts) {
+        // Extract video IDs for the second API call to get durations and full metadata
+        const videoIds = validItems.map((item) => item.id.videoId).join(",");
+
+        const videosUrl = new URL("https://www.googleapis.com/youtube/v3/videos");
+        videosUrl.searchParams.set("part", "snippet,contentDetails");
+        videosUrl.searchParams.set("id", videoIds);
+        videosUrl.searchParams.set("key", process.env.YOUTUBE_API_KEY);
+
+        const videosResponse = await fetch(videosUrl);
+        durationsResolved = videosResponse.ok;
+        const videosData: YoutubeVideosApiResponse = videosResponse.ok
+          ? ((await videosResponse.json()) as YoutubeVideosApiResponse)
+          : { items: [] };
+
+        if (videosData.items) {
+          videosData.items.forEach((item) => {
+            if (item.id) {
+              detailsById.set(item.id, item);
+            }
+          });
+        }
+      }
+
+      const candidates = validItems
+        .map((item) => {
+          const details = detailsById.get(item.id.videoId);
+          const rawDuration = details?.contentDetails?.duration;
+          const liveBroadcastContent =
+            details?.snippet?.liveBroadcastContent ??
+            item.snippet.liveBroadcastContent;
+          const title = decodeHtmlEntities(
+            details?.snippet?.title ?? item.snippet.title
+          );
+          const channel = decodeHtmlEntities(
+            details?.snippet?.channelTitle ?? item.snippet.channelTitle
+          );
+          const description =
+            details?.snippet?.description ?? item.snippet.description;
+          const tags = details?.snippet?.tags;
+          const thumbnails =
+            details?.snippet?.thumbnails ?? item.snippet.thumbnails;
+
+          return {
+            videoId: item.id.videoId,
+            title,
+            channel,
+            description,
+            tags,
+            thumbnails,
+            thumbnail:
+              item.snippet.thumbnails?.medium?.url ??
+              details?.snippet?.thumbnails?.medium?.url ??
+              item.snippet.thumbnails?.default?.url ??
+              details?.snippet?.thumbnails?.default?.url,
+            rawDuration,
+            liveBroadcastContent,
+          };
+        })
+        .filter((candidate) => {
+          return !isBlockedYoutubeVideo({
+            title: candidate.title,
+            description: candidate.description,
+            tags: candidate.tags,
+            isoDuration: candidate.rawDuration,
+            liveBroadcastContent: candidate.liveBroadcastContent,
+            thumbnails: candidate.thumbnails,
+          }).blocked;
+        });
+
+      const shortCheckResults = await Promise.all(
+        candidates.map(async (candidate) => {
+          if (
+            !shouldProbeYoutubeShort(
+              candidate.rawDuration,
+              candidate.liveBroadcastContent
+            )
+          ) {
+            return false;
+          }
+          return isYoutubeShortVideo(candidate.videoId);
+        })
+      );
+
+      const videos: YoutubeSearchResultVideo[] = candidates
+        .filter((_, index) => !shortCheckResults[index])
+        .map((candidate) => ({
+          videoId: candidate.videoId,
+          title: candidate.title,
+          channel: candidate.channel,
+          thumbnail: candidate.thumbnail,
+          duration: formatYoutubeDuration(
+            candidate.rawDuration,
+            candidate.liveBroadcastContent
+          ),
+        }));
+
+      finalDurationsResolved = durationsResolved;
+
+      if (videos.length > 0) {
+        finalVideos = videos;
+        finalNextPageToken = data.nextPageToken || null;
+        break;
+      }
+
+      const incomingNextPageToken = data.nextPageToken || null;
+      if (
+        incomingNextPageToken &&
+        incomingNextPageToken !== currentPageToken &&
+        pageAttempt < MAX_EMPTY_PAGE_ADVANCES
+      ) {
+        currentPageToken = incomingNextPageToken;
+        continue;
+      }
+
+      finalVideos = [];
+      finalNextPageToken = null;
+      break;
+    }
 
     const payload: CachedYoutubeSearchResponse = {
-      videos,
-      nextPageToken: data.nextPageToken || null,
+      videos: finalVideos,
+      nextPageToken: finalNextPageToken,
     };
 
-    if (durationsResolved) {
+    const shouldCache = finalDurationsResolved && finalVideos.length > 0;
+    if (shouldCache) {
       youtubeSearchCache.set(cacheKey, payload);
     }
 
     return NextResponse.json(payload, {
-      headers: durationsResolved
-        ? { "Cache-Control": CACHE_CONTROL_HEADER }
-        : undefined,
+      headers: shouldCache ? { "Cache-Control": CACHE_CONTROL_HEADER } : undefined,
     });
   } catch (error) {
     console.error("YouTube search error:", error);

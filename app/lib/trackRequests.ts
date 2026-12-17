@@ -3,6 +3,7 @@ import {
   type FallbackVideo,
   type Track,
 } from "../types";
+import { isBlockedYoutubeVideo } from "./youtube";
 
 export interface StartLoadMoreOptions {
   manual?: boolean;
@@ -260,7 +261,13 @@ export async function fetchYoutubeSearchPage(
     nextPageToken?: string | null;
   };
 
-  const videos = Array.isArray(data.videos) ? data.videos : [];
+  const videos = (Array.isArray(data.videos) ? data.videos : []).filter(
+    (video) =>
+      !isBlockedYoutubeVideo({
+        title: video.title,
+        displayDuration: video.duration,
+      }).blocked
+  );
   const nextPageToken = resolveNextPageToken(
     options?.pageToken ?? null,
     data.nextPageToken,
